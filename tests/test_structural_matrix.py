@@ -367,6 +367,28 @@ class TestCrossChipMatrix(unittest.TestCase):
                 self.assertAlmostEqual(profile["hbm"]["capacity_gb"], spec["capacity"])
                 self.assertAlmostEqual(profile["hbm"]["bandwidth_tbps"], spec["bandwidth"])
 
+    def test_b300_is_blackwell_ultra_with_nvlink5(self) -> None:
+        b300 = self._profile("B300")
+        self.assertEqual(b300["architecture"], "blackwell_sm103")
+
+        node_profiles = self.chip_matrix["B300"]["node_profiles"]
+        self.assertEqual(len(node_profiles), 1)
+        (fabric,) = [
+            profile["intra_node_fabric"] for profile in node_profiles.values()
+        ]
+        self.assertEqual(fabric["type"], "nvlink5")
+        self.assertAlmostEqual(fabric["unidir_tbps"], 0.9)
+
+        # Hopper chips stay on NVLink 4 and must be strictly slower than B300.
+        for chip in ("H200", "H100", "H20"):
+            hopper_fabric = next(
+                iter(self.chip_matrix[chip]["node_profiles"].values())
+            )["intra_node_fabric"]
+            with self.subTest(chip=chip):
+                self.assertEqual(hopper_fabric["type"], "nvlink4")
+                self.assertAlmostEqual(hopper_fabric["unidir_tbps"], 0.45)
+                self.assertGreater(fabric["unidir_tbps"], hopper_fabric["unidir_tbps"])
+
     # -- FP4 precision-capability invariants ------------------------------
     def test_fp4_models_actually_carry_fp4_weights(self) -> None:
         actual_fp4_models = set()

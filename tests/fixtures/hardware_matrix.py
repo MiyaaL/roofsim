@@ -41,7 +41,7 @@ MODEL_WEIGHT_PRECISION: dict[str, str] = {
 #: H100 share FP8/FP4-fallback numbers while H20 trades FP8 throughput for HBM.
 CHIP_PROFILES: dict[str, dict[str, Any]] = {
     "B300": {
-        "architecture": "blackwell_sm100",
+        "architecture": "blackwell_sm103",
         "compute_pflops": {
             "fp4": 10.0,
             "fp8": 5.0,
@@ -158,6 +158,15 @@ CHIP_PROFILES: dict[str, dict[str, Any]] = {
 def _single_chip_topology(chip: str) -> dict[str, Any]:
     """Return a schema-valid single-chip 8-GPU cluster topology for ``chip``."""
     node_profile = f"{chip.lower()}-hgx-8gpu"
+    # Blackwell Ultra (B300) ships NVLink 5 at 0.9 TB/s unidirectional;
+    # Hopper (H200/H100/H20) remains NVLink 4 at 0.45 TB/s unidirectional.
+    is_blackwell_ultra = CHIP_PROFILES[chip]["architecture"] == "blackwell_sm103"
+    intra_node_fabric = {
+        "type": "nvlink5" if is_blackwell_ultra else "nvlink4",
+        "unidir_tbps": 0.9 if is_blackwell_ultra else 0.45,
+        "latency_us": 1.5,
+        "topology": "nvswitch_full",
+    }
     return {
         "schema_version": "0.1",
         "cluster_id": f"cluster-{chip.lower()}-8gpu",
@@ -169,12 +178,7 @@ def _single_chip_topology(chip: str) -> dict[str, Any]:
                 "host_ddr": {"capacity_tb": 2.0, "bandwidth_tbps": 1.0},
                 "pcie": {"unidir_gbps": 64.0, "latency_us": 2.5},
                 "cpu": {"tokenizer_cores": 32, "tokens_per_core_sec": 450000},
-                "intra_node_fabric": {
-                    "type": "nvlink",
-                    "unidir_tbps": 0.45,
-                    "latency_us": 1.5,
-                    "topology": "nvswitch_full",
-                },
+                "intra_node_fabric": intra_node_fabric,
                 "monthly_rental_cny": 200000,
             }
         },
