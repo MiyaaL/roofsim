@@ -13,7 +13,7 @@ Multi-stage heterogeneous topology:
 from __future__ import annotations
 
 from roofsim.frontends.spec_builder import SpecGraphBuilder
-from roofsim.ir.simgraph import LayerGroup, OpType, SimNode, TensorMeta, SimGraph
+from roofsim.ir.simgraph import LayerGroup, OpType, SimGraph, SimNode, TensorMeta
 
 try:
     import torch
