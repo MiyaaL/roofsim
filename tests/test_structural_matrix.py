@@ -28,10 +28,13 @@ for _p in (str(SRC), str(TESTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from fixtures import models as fixtures  # noqa: E402
+from fixtures import hardware_matrix, models as fixtures, parallelism_matrix  # noqa: E402
+from roofsim.hardware.topology import ClusterTopology  # noqa: E402
 from roofsim.ir.simgraph import OpType, SimGraph  # noqa: E402
 
 SCHEMA_PATH = ROOT / "schemas" / "simgraph.schema.json"
+CLUSTER_SCHEMA_PATH = ROOT / "schemas" / "cluster_hardware.schema.json"
+DEPLOYMENT_SCHEMA_PATH = ROOT / "schemas" / "deployment.schema.json"
 
 
 class TestStructuralMatrixGraphs(unittest.TestCase):
@@ -306,6 +309,322 @@ class TestStructuralMatrixTorch(unittest.TestCase):
         print("\n[FX tracing observations]")
         for name, obs in observations.items():
             print(f"  {name}: {obs}")
+
+
+class TestCrossChipMatrix(unittest.TestCase):
+    """Per-model x per-chip invariants across B300 / H200 / H100 / H20."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.chip_matrix = hardware_matrix.build_chip_matrix()
+        cls.graphs = fixtures.build_all_simgraphs()
+
+    def _profile(self, chip: str) -> dict:
+        return self.chip_matrix[chip]["chip_profiles"][chip]
+
+    # -- matrix completeness (omitting ANY chip must fail) -----------------
+    def test_all_required_chips_are_present(self) -> None:
+        self.assertEqual(
+            set(hardware_matrix.REQUIRED_CHIPS), {"B300", "H200", "H100", "H20"}
+        )
+        # Set equality, not just subset: a missing chip must break this test.
+        self.assertEqual(set(self.chip_matrix), set(hardware_matrix.REQUIRED_CHIPS))
+        self.assertTrue(set(hardware_matrix.REQUIRED_CHIPS) <= set(self.chip_matrix))
+        self.assertEqual(hardware_matrix.validate_chip_matrix(self.chip_matrix), [])
+
+    def test_chip_topologies_validate_structurally(self) -> None:
+        for chip, topology in self.chip_matrix.items():
+            with self.subTest(chip=chip):
+                cluster = ClusterTopology.from_dict(topology)
+                self.assertEqual(cluster.validate(), [])
+                self.assertEqual(cluster.schema_version, "0.1")
+                self.assertIn(chip, cluster.chip_profiles)
+                self.assertEqual(topology["chip_profiles"][chip], hardware_matrix.CHIP_PROFILES[chip])
+
+    def test_chip_topologies_validate_against_json_schema(self) -> None:
+        try:
+            import jsonschema  # type: ignore
+        except ImportError:  # pragma: no cover - optional dev dependency
+            self.skipTest("jsonschema not installed; ClusterTopology.validate() already ran")
+        schema = json.loads(CLUSTER_SCHEMA_PATH.read_text(encoding="utf-8"))
+        for chip, topology in self.chip_matrix.items():
+            with self.subTest(chip=chip):
+                jsonschema.validate(instance=topology, schema=schema)
+
+    def test_chip_spec_values_and_precision_capabilities(self) -> None:
+        expected = {
+            "B300": dict(fp4_cap="native", fp4=10.0, fp8=5.0, capacity=288.0, bandwidth=8.0),
+            "H200": dict(fp4_cap="dequant_to_fp8", fp4=0.0, fp8=1.979, capacity=141.0, bandwidth=4.8),
+            "H100": dict(fp4_cap="dequant_to_fp8", fp4=0.0, fp8=1.979, capacity=80.0, bandwidth=3.35),
+            "H20": dict(fp4_cap="dequant_to_fp8", fp4=0.0, fp8=0.296, capacity=96.0, bandwidth=4.0),
+        }
+        for chip, spec in expected.items():
+            profile = self._profile(chip)
+            with self.subTest(chip=chip):
+                self.assertEqual(profile["precision_capabilities"]["fp4"], spec["fp4_cap"])
+                self.assertAlmostEqual(profile["compute_pflops"]["fp4"], spec["fp4"])
+                self.assertAlmostEqual(profile["compute_pflops"]["fp8"], spec["fp8"])
+                self.assertAlmostEqual(profile["hbm"]["capacity_gb"], spec["capacity"])
+                self.assertAlmostEqual(profile["hbm"]["bandwidth_tbps"], spec["bandwidth"])
+
+    # -- FP4 precision-capability invariants ------------------------------
+    def test_fp4_models_actually_carry_fp4_weights(self) -> None:
+        actual_fp4_models = set()
+        for name, graph in self.graphs.items():
+            dtypes = {
+                (weight.quant_recipe or weight.dtype)
+                for node in graph.nodes
+                for weight in node.weights
+            }
+            if "fp4" in dtypes:
+                actual_fp4_models.add(name)
+        self.assertTrue(
+            hardware_matrix.FP4_MODELS <= actual_fp4_models,
+            f"Expected FP4 weights in {sorted(hardware_matrix.FP4_MODELS)}, "
+            f"found {sorted(actual_fp4_models)}",
+        )
+        for model in hardware_matrix.FP4_MODELS:
+            self.assertEqual(hardware_matrix.MODEL_WEIGHT_PRECISION[model], "fp4")
+
+    def test_fp4_models_native_on_b300_and_dequant_on_hoppers(self) -> None:
+        for model in hardware_matrix.FP4_MODELS:
+            for chip in hardware_matrix.REQUIRED_CHIPS:
+                profile = self._profile(chip)
+                capability = profile["precision_capabilities"]["fp4"]
+                effective = hardware_matrix.effective_compute_pflops(profile, "fp4")
+                with self.subTest(model=model, chip=chip):
+                    if chip == "B300":
+                        self.assertEqual(capability, "native")
+                        self.assertAlmostEqual(effective, 10.0)
+                    else:
+                        self.assertEqual(capability, "dequant_to_fp8")
+                        self.assertAlmostEqual(
+                            effective, profile["compute_pflops"]["fp8"]
+                        )
+                    self.assertGreater(effective, 0.0, "effective compute must be positive")
+
+    def test_every_model_has_positive_effective_compute_on_every_chip(self) -> None:
+        for model, precision in hardware_matrix.MODEL_WEIGHT_PRECISION.items():
+            for chip in hardware_matrix.REQUIRED_CHIPS:
+                effective = hardware_matrix.effective_compute_pflops(
+                    self._profile(chip), precision
+                )
+                with self.subTest(model=model, chip=chip, precision=precision):
+                    self.assertGreater(effective, 0.0)
+
+    # -- cross-chip physical ordering invariants --------------------------
+    def test_cross_chip_physical_ordering(self) -> None:
+        capacity = {
+            chip: self._profile(chip)["hbm"]["capacity_gb"]
+            for chip in hardware_matrix.REQUIRED_CHIPS
+        }
+        bandwidth = {
+            chip: self._profile(chip)["hbm"]["bandwidth_tbps"]
+            for chip in hardware_matrix.REQUIRED_CHIPS
+        }
+        fp8 = {
+            chip: self._profile(chip)["compute_pflops"]["fp8"]
+            for chip in hardware_matrix.REQUIRED_CHIPS
+        }
+        # HBM capacity: B300 > H200 > H20 > H100
+        self.assertGreater(capacity["B300"], capacity["H200"])
+        self.assertGreater(capacity["H200"], capacity["H20"])
+        self.assertGreater(capacity["H20"], capacity["H100"])
+        # HBM bandwidth: B300 > H200 > H20 > H100
+        self.assertGreater(bandwidth["B300"], bandwidth["H200"])
+        self.assertGreater(bandwidth["H200"], bandwidth["H20"])
+        self.assertGreater(bandwidth["H20"], bandwidth["H100"])
+        # FP8 compute: B300 > H200 == H100 > H20
+        self.assertGreater(fp8["B300"], fp8["H200"])
+        self.assertAlmostEqual(fp8["H200"], fp8["H100"])
+        self.assertGreater(fp8["H100"], fp8["H20"])
+
+    # -- omission detection guards ----------------------------------------
+    def test_omitting_any_chip_is_detected(self) -> None:
+        for chip in hardware_matrix.REQUIRED_CHIPS:
+            with self.subTest(omitted=chip):
+                broken = {
+                    name: topo
+                    for name, topo in self.chip_matrix.items()
+                    if name != chip
+                }
+                errors = hardware_matrix.validate_chip_matrix(broken)
+                self.assertTrue(errors, f"omitting {chip} was not detected")
+                self.assertTrue(any(chip in err for err in errors), errors)
+
+    def test_omitting_all_but_one_chip_is_detected(self) -> None:
+        broken = {"B300": self.chip_matrix["B300"]}
+        errors = hardware_matrix.validate_chip_matrix(broken)
+        self.assertTrue(errors)
+        joined = " ".join(errors)
+        for chip in ("H200", "H100", "H20"):
+            self.assertIn(chip, joined)
+
+
+class TestCrossParallelismMatrix(unittest.TestCase):
+    """TP / EP / P-D structural coverage plus omission-detection guards."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.model_graphs = fixtures.build_all_simgraphs()
+        cls.pd_graph = parallelism_matrix.build_pd_simgraph()
+        cls.graphs = {**cls.model_graphs, "mini_pd_disaggregated": cls.pd_graph}
+        cls.deployments = parallelism_matrix.build_deployments()
+
+    def _ep_nodes(self, name: str):
+        graph = self.model_graphs[name]
+        return [
+            node
+            for node in graph.nodes
+            if node.op_type is OpType.COLLECTIVE
+            and node.attributes.get("collective_kind") == "all_to_all"
+        ]
+
+    # -- strategy & primitive completeness --------------------------------
+    def test_all_required_strategies_declared(self) -> None:
+        self.assertEqual(
+            set(parallelism_matrix.REQUIRED_PARALLELISM_STRATEGIES), {"TP", "EP", "P-D"}
+        )
+        self.assertEqual(set(self.deployments), {"TP", "EP", "P-D"})
+        self.assertEqual(
+            parallelism_matrix.validate_parallelism_matrix(self.graphs, self.deployments), []
+        )
+
+    def test_tp_all_reduce_primitive_present(self) -> None:
+        kinds = parallelism_matrix.collect_collective_kinds(self.model_graphs)
+        self.assertIn("all_reduce", kinds)
+        dense = self.model_graphs["mini_dense_gqa"]
+        all_reduce = [
+            node
+            for node in dense.nodes
+            if node.op_type is OpType.COLLECTIVE
+            and node.attributes.get("collective_kind") == "all_reduce"
+        ]
+        self.assertTrue(all_reduce, "mini_dense_gqa must exercise a TP all_reduce")
+        self.assertTrue(all(node.attributes.get("tp_size", 1) > 1 for node in all_reduce))
+
+    def test_ep_all_to_all_wraps_routed_experts(self) -> None:
+        for name in ("mini_sparse_moe", "mini_mla_sparse"):
+            graph = self.model_graphs[name]
+            ep_nodes = self._ep_nodes(name)
+            with self.subTest(model=name):
+                self.assertEqual(len(ep_nodes), 2, "EP needs dispatch + combine collectives")
+                phases = {node.attributes.get("phase") for node in ep_nodes}
+                self.assertEqual(phases, {"dispatch", "combine"})
+                self.assertTrue(all(node.attributes.get("ep_size", 1) > 1 for node in ep_nodes))
+
+                grouped = next(
+                    node for node in graph.nodes if node.op_type is OpType.GROUPED_GEMM
+                )
+                edges = {(edge.src, edge.dst) for edge in graph.edges}
+                dispatch = next(n for n in ep_nodes if n.attributes["phase"] == "dispatch")
+                combine = next(n for n in ep_nodes if n.attributes["phase"] == "combine")
+                self.assertIn((dispatch.node_id, grouped.node_id), edges)
+                self.assertIn((grouped.node_id, combine.node_id), edges)
+
+    def test_pd_kv_transfer_bridges_prefill_to_decode(self) -> None:
+        kv_nodes = [
+            node for node in self.pd_graph.nodes if node.op_type is OpType.KV_TRANSFER
+        ]
+        self.assertEqual(len(kv_nodes), 1)
+        transfer = kv_nodes[0]
+        self.assertEqual(transfer.attributes.get("transfer"), "prefill_to_decode")
+
+        node_by_id = {node.node_id: node for node in self.pd_graph.nodes}
+        preds = [edge.src for edge in self.pd_graph.edges if edge.dst == transfer.node_id]
+        succs = [edge.dst for edge in self.pd_graph.edges if edge.src == transfer.node_id]
+        self.assertTrue(preds and succs, "kv_transfer must sit between two stages")
+        self.assertEqual(node_by_id[preds[0]].attributes.get("phase"), "prefill")
+        self.assertEqual(node_by_id[succs[0]].attributes.get("phase"), "decode")
+
+    def test_pd_graph_is_valid(self) -> None:
+        self.assertEqual(self.pd_graph.validate(), [])
+        self.assertEqual(self.pd_graph.schema_version, "0.1")
+        try:
+            import jsonschema  # type: ignore
+        except ImportError:  # pragma: no cover - optional dev dependency
+            return
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.validate(instance=self.pd_graph.to_dict(), schema=schema)
+
+    def test_all_three_graph_primitives_exercised(self) -> None:
+        providers = {"all_reduce": set(), "all_to_all": set(), "kv_transfer": set()}
+        for name, graph in self.graphs.items():
+            for node in graph.nodes:
+                if node.op_type is OpType.COLLECTIVE:
+                    kind = node.attributes.get("collective_kind")
+                    if kind in providers:
+                        providers[kind].add(name)
+                elif node.op_type is OpType.KV_TRANSFER:
+                    providers["kv_transfer"].add(name)
+        for primitive, names in providers.items():
+            with self.subTest(primitive=primitive):
+                self.assertTrue(names, f"no graph exercises {primitive}")
+
+    # -- deployment schema validation -------------------------------------
+    def test_deployments_validate_against_json_schema(self) -> None:
+        try:
+            import jsonschema  # type: ignore
+        except ImportError:  # pragma: no cover - optional dev dependency
+            self.skipTest("jsonschema not installed")
+        schema = json.loads(DEPLOYMENT_SCHEMA_PATH.read_text(encoding="utf-8"))
+        for strategy, deployment in self.deployments.items():
+            with self.subTest(strategy=strategy):
+                jsonschema.validate(instance=deployment, schema=schema)
+                if strategy == "P-D":
+                    self.assertEqual(deployment["mode"], "pd_disaggregated")
+                    self.assertIn("pd_transfer", deployment["kv_cache"])
+                    self.assertTrue({"prefill", "decode"} <= set(deployment["roles"]))
+                else:
+                    self.assertEqual(deployment["mode"], "colocated")
+                    if strategy == "TP":
+                        self.assertTrue(
+                            any(r["tp"] > 1 for r in deployment["roles"].values())
+                        )
+                    if strategy == "EP":
+                        self.assertTrue(
+                            any(r["ep"] > 1 for r in deployment["roles"].values())
+                        )
+
+    # -- omission detection guards ----------------------------------------
+    def test_omitting_any_strategy_is_detected(self) -> None:
+        for strategy in parallelism_matrix.REQUIRED_PARALLELISM_STRATEGIES:
+            with self.subTest(omitted=strategy):
+                broken = {
+                    name: dep
+                    for name, dep in self.deployments.items()
+                    if name != strategy
+                }
+                errors = parallelism_matrix.validate_parallelism_matrix(self.graphs, broken)
+                self.assertTrue(errors, f"omitting strategy {strategy} was not detected")
+                self.assertTrue(any(strategy in err for err in errors), errors)
+
+    def test_omitting_all_reduce_primitive_is_detected(self) -> None:
+        broken = {
+            name: graph
+            for name, graph in self.graphs.items()
+            if name != "mini_dense_gqa"
+        }
+        errors = parallelism_matrix.validate_parallelism_matrix(broken, self.deployments)
+        self.assertTrue(any("all_reduce" in err for err in errors), errors)
+
+    def test_omitting_all_to_all_primitive_is_detected(self) -> None:
+        broken = {
+            name: graph
+            for name, graph in self.graphs.items()
+            if name not in ("mini_sparse_moe", "mini_mla_sparse")
+        }
+        errors = parallelism_matrix.validate_parallelism_matrix(broken, self.deployments)
+        self.assertTrue(any("all_to_all" in err for err in errors), errors)
+
+    def test_omitting_kv_transfer_primitive_is_detected(self) -> None:
+        broken = {
+            name: graph
+            for name, graph in self.graphs.items()
+            if name != "mini_pd_disaggregated"
+        }
+        errors = parallelism_matrix.validate_parallelism_matrix(broken, self.deployments)
+        self.assertTrue(any("kv_transfer" in err for err in errors), errors)
 
 
 if __name__ == "__main__":

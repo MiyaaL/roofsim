@@ -22,6 +22,7 @@ EXPECTED_OP_TYPES = frozenset(
         "norm",
         "activation",
         "lm_head",
+        "collective",
     }
 )
 EXPECTED_STAGES = frozenset({"vision", "encoder", "decoder", "head"})

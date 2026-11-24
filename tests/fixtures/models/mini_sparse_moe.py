@@ -162,6 +162,22 @@ def build_simgraph() -> SimGraph:
                 },
             )
         )
+        # ---- EP: all_to_all dispatch of tokens to their owning experts ----
+        .add_node(
+            SimNode(
+                node_id="dec_ep_dispatch",
+                op_type=OpType.COLLECTIVE,
+                layer_group_id="decoder_layer",
+                name="ep_all_to_all_dispatch",
+                inputs=[_tensor("moe_input", ["M", h])],
+                outputs=[_tensor("dispatched_tokens", ["M", h])],
+                attributes={
+                    "collective_kind": "all_to_all",
+                    "ep_size": 8,
+                    "phase": "dispatch",
+                },
+            )
+        )
         .add_node(
             SimNode(
                 node_id="dec_grouped_experts",
@@ -169,17 +185,33 @@ def build_simgraph() -> SimGraph:
                 layer_group_id="decoder_layer",
                 name="routed_experts_grouped_gemm",
                 inputs=[
-                    _tensor("moe_input", ["M", h]),
+                    _tensor("dispatched_tokens", ["M", h]),
                     _tensor("expert_indices", ["M", "TOP_K"], "int32"),
                     _tensor("routing_weights", ["M", "TOP_K"]),
                 ],
-                weights=[_tensor("expert_weights", ["N_ROUTED_EXPERTS", h, 5632], "fp8")],
-                outputs=[_tensor("routed_out", ["M", h])],
-                compute_dtype="fp8",
+                weights=[_tensor("expert_weights", ["N_ROUTED_EXPERTS", h, 5632], "fp4")],
+                outputs=[_tensor("routed_local", ["M", h])],
+                compute_dtype="fp4",
                 attributes={
                     "n_routed_experts": 8,
                     "top_k": 2,
                     "grouped": "expert_parallel",
+                },
+            )
+        )
+        # ---- EP: all_to_all combine of per-expert partial results ----
+        .add_node(
+            SimNode(
+                node_id="dec_ep_combine",
+                op_type=OpType.COLLECTIVE,
+                layer_group_id="decoder_layer",
+                name="ep_all_to_all_combine",
+                inputs=[_tensor("routed_local", ["M", h])],
+                outputs=[_tensor("routed_out", ["M", h])],
+                attributes={
+                    "collective_kind": "all_to_all",
+                    "ep_size": 8,
+                    "phase": "combine",
                 },
             )
         )
@@ -254,10 +286,12 @@ def build_simgraph() -> SimGraph:
         .connect("dec_o_proj", "dec_residual_1", tensor_name="attn_proj")
         .connect("dec_residual_1", "dec_moe_norm", tensor_name="hidden_1")
         .connect("dec_moe_norm", "dec_moe_router", tensor_name="moe_input")
-        .connect("dec_moe_norm", "dec_grouped_experts", tensor_name="moe_input")
+        .connect("dec_moe_norm", "dec_ep_dispatch", tensor_name="moe_input")
+        .connect("dec_ep_dispatch", "dec_grouped_experts", tensor_name="dispatched_tokens")
         .connect("dec_moe_norm", "dec_shared_expert", tensor_name="moe_input")
         .connect("dec_moe_router", "dec_grouped_experts", edge_kind="control")
-        .connect("dec_grouped_experts", "dec_moe_combine", tensor_name="routed_out")
+        .connect("dec_grouped_experts", "dec_ep_combine", tensor_name="routed_local")
+        .connect("dec_ep_combine", "dec_moe_combine", tensor_name="routed_out")
         .connect("dec_shared_expert", "dec_moe_combine", tensor_name="shared_out")
         .connect("dec_moe_combine", "dec_residual_2", tensor_name="moe_out")
         .connect("dec_residual_2", "final_norm", tensor_name="block_out")
@@ -275,6 +309,7 @@ def build_simgraph() -> SimGraph:
         "N_ROUTED_EXPERTS": 8,
         "TOP_K": 2,
         "n_shared_experts": 1,
+        "ep_size": 8,
     }
     return graph
 
