@@ -187,11 +187,26 @@ def _format_issue_labels(labels: list[Any]) -> str:
     return ", ".join(names) if names else "(none)"
 
 
+def resolve_ruff_command(python_bin: str | None = None) -> str:
+    """Prefer the ``ruff`` executable installed beside the configured Python binary."""
+    candidates: list[Path] = []
+    if python_bin and (os.sep in python_bin or "/" in python_bin):
+        candidates.append(Path(python_bin).with_name("ruff"))
+    exe = Path(sys.executable)
+    if exe.name:
+        candidates.append(exe.with_name("ruff"))
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return "ruff"
+
+
 def hydrate_issue_task(
     issue_num: int,
     agent_id: str,
     comment_limit: int = 5,
     client: Any = None,
+    python_bin: str | None = None,
 ) -> str:
     """Build a role-appropriate prompt from live GitHub Issue state.
 
@@ -226,6 +241,8 @@ def hydrate_issue_task(
         f"Recent review comments (oldest first, last {comment_limit}):\n{comment_block}\n"
     )
 
+    ruff_cmd = resolve_ruff_command(python_bin)
+
     if agent_id != "agent_d":
         role = (
             "You are the DEV/FIX agent for this Issue. Work ONLY in your isolated branch/worktree.\n"
@@ -234,6 +251,7 @@ def hydrate_issue_task(
             "2. Diagnose the root cause (zero model hardcoding, no hard PyTorch dependency in core packages).\n"
             "3. Implement the fix/feature and add thorough unit tests.\n"
             "4. Run the full test suites and record exact command output.\n"
+            f"   Lint gate (MUST report 0 errors before you commit/push): {ruff_cmd} check src tests scripts\n"
             "5. Commit, push your branch to origin, and hand off to Agent D:\n"
             f"   python3 scripts/gh_ops.py mark-review --issue {issue_num} --branch <branch> --summary \"...\"\n"
             "Do NOT open the final PR and do NOT merge to main — that is Agent D's gate."
@@ -243,10 +261,11 @@ def hydrate_issue_task(
             "You are the INDEPENDENT VERIFIER (Agent D, cross-model audit) for this Issue.\n"
             f"1. Fetch origin and check out the dev branch in a clean detached worktree (verify-issue-{issue_num}).\n"
             "2. Reproduce the Issue / acceptance criteria independent of the dev agent.\n"
-            "3. Run the full unittest + pytest suites, schema/config validation, and architecture audit.\n"
+            "3. Run the full unittest + pytest suites, the ruff lint gate "
+            f"(`{ruff_cmd} check src tests scripts`), schema/config validation, and architecture audit.\n"
             "4. If defects remain, reject with a concrete checklist:\n"
             f"   python3 scripts/gh_ops.py request-changes --issue {issue_num} --reason-file <file>\n"
-            "5. If everything passes, open the linked PR and mark verified:\n"
+            "5. If everything passes (ruff MUST report 0 errors), open the linked PR and mark verified:\n"
             f"   python3 scripts/gh_ops.py open-pr --issue {issue_num} --head <branch> --base main "
             f"--title \"... (#{issue_num})\" --body-file <file>\n"
             f"The PR body MUST include `Closes #{issue_num}` plus exact command outputs."
@@ -526,6 +545,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 args.issue,
                 args.agent,
                 comment_limit=getattr(args, "comment_limit", 5),
+                python_bin=str(cfg.get("runtime", {}).get("python_bin", "python3")),
             )
         task = f"{task}\n\n--- Auto-hydrated Issue #{args.issue} context ---\n{hydrated}" if task else hydrated
 

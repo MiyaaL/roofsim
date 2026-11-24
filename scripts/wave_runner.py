@@ -10,8 +10,10 @@ the wave summary so they can receive extra sign-off.
 Key behaviours
 --------------
 - Picks Agent B for QA-only (``type:test-gap`` / ``role:qa``) Issues, else Agent C.
-- Creates/reset an isolated dev worktree (``wt-issue-<N>``) then a clean detached
-  verification worktree (``verify-issue-<N>``).
+- Creates an isolated dev worktree (``wt-issue-<N>``) from ``origin/main`` on the
+  first round, and then a clean detached verification worktree (``verify-issue-<N>``).
+- Preserves the dev worktree and branch HEAD across ``changes-requested`` bounces
+  so Agent C's committed/pushed fix is never reset back to ``origin/main``.
 - Loops dev <-> verifier on ``status:changes-requested`` up to ``--max-bounces``;
   on exhaustion (or a fatal error) it adds ``needs:manager-arbitration`` and stops.
 - Prints a concise Wave Summary table for Agent A.
@@ -27,9 +29,10 @@ import fnmatch
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -115,13 +118,21 @@ def is_high_risk(files: list[str] | None) -> bool:
 # --------------------------------------------------------------------------- #
 # Default implementations (real subprocess / git)
 # --------------------------------------------------------------------------- #
-def _run_git(args: list[str], cwd: Path | str = REPO_ROOT) -> subprocess.CompletedProcess:
+def _run_git(args: list[str], cwd: Path | str | None = None) -> subprocess.CompletedProcess:
+    # Resolve at call time so tests/tools can redirect the repo root.
+    target = REPO_ROOT if cwd is None else cwd
     return subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        ["git", "-C", str(target), *args],
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def _rev_parse(ref: str, cwd: Path | str | None = None) -> str:
+    """Return the commit SHA for ``ref`` or an empty string when it does not exist."""
+    res = _run_git(["rev-parse", "--verify", "--quiet", ref], cwd=cwd)
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 def default_agent_runner(
@@ -200,17 +211,72 @@ class WaveOrchestrator:
         return default_agent_runner(agent_id, issue_num, log_dir=self.log_dir, **kwargs)
 
     # -- worktree lifecycle -------------------------------------------------- #
-    def _prepare_dev_worktree(self, path: Path, branch: str) -> None:
+    @staticmethod
+    def _branch_has_commits_ahead(branch: str) -> bool:
+        """True when ``branch`` (local or ``origin/``) has commits not in origin/main."""
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+            if not _rev_parse(ref):
+                continue
+            res = _run_git(["rev-list", "--count", f"origin/main..{ref}"])
+            count = res.stdout.strip()
+            if res.returncode == 0 and count.isdigit() and int(count) > 0:
+                return True
+        return False
+
+    @staticmethod
+    def _checkout_existing_branch(path: Path, branch: str) -> None:
+        """Attach ``path`` to ``branch`` without discarding any committed work."""
+        current = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path).stdout.strip()
+        if current == branch:
+            return
+        if _rev_parse(f"refs/heads/{branch}"):
+            _run_git(["checkout", branch], cwd=path)
+        elif _rev_parse(f"refs/remotes/origin/{branch}"):
+            _run_git(["checkout", "-b", branch, "--track", f"origin/{branch}"], cwd=path)
+
+    def _prepare_dev_worktree(self, path: Path, branch: str, *, resume: bool = False) -> None:
+        """Create the dev worktree, or preserve it across review bounces.
+
+        A genuinely fresh workflow starts from a clean ``origin/main``. Any
+        resumed workflow (``resume=True``, e.g. after ``status:changes-requested``)
+        or a branch that already has commits ahead of ``origin/main`` is left
+        untouched so Agent C's prior commits survive every bounce round.
+        """
         if not self.prepare_worktrees:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        _run_git(["fetch", "origin", "--prune"], cwd=REPO_ROOT)
+
+        # Preserve when explicitly resuming or when the branch already carries work.
+        preserve = resume or self._branch_has_commits_ahead(branch)
+
         if path.exists():
-            _run_git(["fetch", "origin", "--prune"], cwd=REPO_ROOT)
+            if preserve:
+                # NEVER reset to origin/main on a bounce: keep Agent C's commits
+                # (and any uncommitted edits) intact for the next dev round.
+                self._checkout_existing_branch(path, branch)
+                return
+            # Genuinely fresh workflow reusing a stale worktree directory.
             _run_git(["checkout", "-B", branch, "origin/main"], cwd=path)
             _run_git(["reset", "--hard", "origin/main"], cwd=path)
-        else:
-            _run_git(["fetch", "origin", "--prune"], cwd=REPO_ROOT)
-            _run_git(["worktree", "add", "-B", branch, str(path), "origin/main"], cwd=REPO_ROOT)
+            return
+
+        if preserve:
+            if _rev_parse(f"refs/heads/{branch}"):
+                _run_git(["worktree", "add", str(path), branch], cwd=REPO_ROOT)
+            elif _rev_parse(f"refs/remotes/origin/{branch}"):
+                _run_git(
+                    ["worktree", "add", "-b", branch, str(path), f"origin/{branch}"],
+                    cwd=REPO_ROOT,
+                )
+            else:
+                _run_git(
+                    ["worktree", "add", "-B", branch, str(path), "origin/main"],
+                    cwd=REPO_ROOT,
+                )
+            return
+
+        _run_git(["worktree", "add", "-B", branch, str(path), "origin/main"], cwd=REPO_ROOT)
 
     def _prepare_verify_worktree(self, path: Path, branch: str) -> None:
         if not self.prepare_worktrees:
@@ -283,7 +349,9 @@ class WaveOrchestrator:
 
         while True:
             # ---- dev / fix round ------------------------------------------
-            self._prepare_dev_worktree(dev_wt, branch)
+            # Resume (never reset) the dev worktree on review bounces so Agent C's
+            # previously committed/pushed fix survives into the next round.
+            self._prepare_dev_worktree(dev_wt, branch, resume=record["bounces"] > 0)
             dres = self.runner(
                 dev_agent, issue_num, worktree=str(dev_wt), branch=branch, role="dev"
             ) or {}
@@ -406,7 +474,7 @@ def _parse_issues(raw: str | None) -> list[int]:
         try:
             out.append(int(part))
         except ValueError:
-            raise SystemExit(f"Invalid issue number: {part!r}")
+            raise SystemExit(f"Invalid issue number: {part!r}") from None
     return out
 
 

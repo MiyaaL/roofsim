@@ -141,6 +141,28 @@ class TestIssueHydration(unittest.TestCase):
         self.assertIn("DEV/FIX agent", prompt)
         self.assertNotIn("INDEPENDENT VERIFIER", prompt)
 
+    def test_dev_and_verifier_prompts_enforce_ruff_lint_gate(self) -> None:
+        dev = agent_runner.hydrate_issue_task(
+            8, "agent_c", client=self._client(), python_bin="/opt/env/bin/python3"
+        )
+        self.assertIn("ruff", dev)
+        self.assertIn("check src tests scripts", dev)
+        verifier = agent_runner.hydrate_issue_task(
+            8, "agent_d", client=self._client(), python_bin="/opt/env/bin/python3"
+        )
+        self.assertIn("check src tests scripts", verifier)
+
+    def test_resolve_ruff_command_prefers_sibling_of_python_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            py = Path(tmp) / "python3"
+            ruff = Path(tmp) / "ruff"
+            py.write_text("", encoding="utf-8")
+            ruff.write_text("", encoding="utf-8")
+            self.assertEqual(agent_runner.resolve_ruff_command(str(py)), str(ruff))
+        # Unknown path with no sibling executable falls back to PATH lookup.
+        with mock.patch.object(agent_runner.sys, "executable", "/no/such/python3"):
+            self.assertEqual(agent_runner.resolve_ruff_command("/no/such/env/bin/python3"), "ruff")
+
 
 # --------------------------------------------------------------------------- #
 # 2. -p mode uses DEVNULL stdin + --task/--issue combine
@@ -473,7 +495,127 @@ class TestWaveStateMachine(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 6. CLI --dry-run wave execution
+# 6. Real-git regression: bounce retries must preserve Agent C's commits
+# --------------------------------------------------------------------------- #
+class TestWaveWorktreeBouncePreservesCommits(unittest.TestCase):
+    """End-to-end check against a throwaway git repo.
+
+    Reproduces the Issue #8 defect: round 1 commits/pushes a fix, Agent D asks
+    for changes, and the retry must NOT reset the dev worktree to ``origin/main``.
+    """
+
+    @staticmethod
+    def _git(args: list[str], cwd: Path, *, check: bool = True) -> subprocess.CompletedProcess:
+        res = subprocess.run(
+            ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False
+        )
+        if check and res.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed:\n{res.stdout}\n{res.stderr}")
+        return res
+
+    def _seed_repo(self, root: Path) -> tuple[Path, Path]:
+        origin = root / "origin.git"
+        seed = root / "seed"
+        subprocess.run(
+            ["git", "init", "--bare", "-b", "main", str(origin)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "init", "-b", "main", str(seed)], capture_output=True, text=True, check=True
+        )
+        self._git(["config", "user.email", "test@example.com"], seed)
+        self._git(["config", "user.name", "Test Agent"], seed)
+        (seed / "README.md").write_text("seed\n", encoding="utf-8")
+        self._git(["add", "README.md"], seed)
+        self._git(["commit", "-m", "seed"], seed)
+        self._git(["remote", "add", "origin", str(origin)], seed)
+        self._git(["push", "-u", "origin", "main"], seed)
+        return origin, seed
+
+    def test_changes_requested_retry_preserves_round_one_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _origin, seed = self._seed_repo(root)
+            worktree_base = root / "wts"
+            branch = "feat/issue-8-wave-runner"
+
+            gh = FakeGitHub(
+                _issue(title="Wave runner"),
+                pr={"number": 5, "url": "https://github.com/o/r/pull/5"},
+            )
+            dev_rounds = 0
+            observed: dict[str, object] = {}
+
+            def runner(agent_id, issue_num, **kwargs):
+                nonlocal dev_rounds
+                wt = Path(kwargs["worktree"])
+                self.assertEqual(kwargs["branch"], branch)
+                if agent_id == "agent_c":
+                    dev_rounds += 1
+                    if dev_rounds == 1:
+                        (wt / "fix.txt").write_text("agent-c-round-1\n", encoding="utf-8")
+                        self._git(["add", "fix.txt"], wt)
+                        self._git(["commit", "-m", "fix: round1"], wt)
+                        self._git(["push", "origin", f"HEAD:{branch}"], wt)
+                        observed["round1_sha"] = self._git(
+                            ["rev-parse", "HEAD"], wt
+                        ).stdout.strip()
+                    else:
+                        # The prior fix MUST still exist in the resumed worktree.
+                        observed["fix_file_survives"] = (wt / "fix.txt").exists()
+                        observed["head_has_round1"] = self._git(
+                            ["log", "--format=%s"], wt
+                        ).stdout.find("fix: round1") >= 0
+                    gh.set_status("status:ready-for-review")
+                elif dev_rounds == 1:
+                    gh.set_status("status:changes-requested")
+                else:
+                    gh.set_status("status:verified")
+                return {"returncode": 0}
+
+            with mock.patch.object(wave_runner, "REPO_ROOT", seed):
+                rec = wave_runner.WaveOrchestrator(
+                    [8],
+                    github=gh,
+                    runner=runner,
+                    worktree_base=worktree_base,
+                    prepare_worktrees=True,
+                    parallel=1,
+                    max_bounces=2,
+                ).run()[0]
+
+            self.assertEqual(rec["status"], "verified")
+            self.assertEqual(rec["bounces"], 1)
+            self.assertTrue(observed["fix_file_survives"])
+            self.assertTrue(observed["head_has_round1"])
+
+            dev_wt = worktree_base / "wt-issue-8"
+            # Local dev branch still carries the round-1 commit (not reset to main).
+            ahead = self._git(["rev-list", "--count", "origin/main..HEAD"], dev_wt)
+            self.assertGreater(int(ahead.stdout.strip()), 0)
+            ancestor = self._git(
+                ["merge-base", "--is-ancestor", str(observed["round1_sha"]), "HEAD"],
+                dev_wt,
+                check=False,
+            )
+            self.assertEqual(ancestor.returncode, 0)
+
+            # The pushed remote branch was not reverted either.
+            remote_log = self._git(["log", "--format=%s", f"origin/{branch}"], dev_wt)
+            self.assertIn("fix: round1", remote_log.stdout)
+
+            # Verification worktree stays clean + detached on origin/<branch>.
+            verify_wt = worktree_base / "verify-issue-8"
+            self.assertNotEqual(
+                self._git(["rev-parse", "--abbrev-ref", "HEAD"], verify_wt).stdout.strip(),
+                branch,
+            )
+
+
+# --------------------------------------------------------------------------- #
+# 7. CLI --dry-run wave execution
 # --------------------------------------------------------------------------- #
 class TestWaveCliDryRun(unittest.TestCase):
     def test_dry_run_lists_issues_without_executing_agents(self) -> None:

@@ -13,7 +13,8 @@ missing, so omission is caught by the tests.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from roofsim.frontends.spec_builder import SpecGraphBuilder
 from roofsim.ir.simgraph import LayerGroup, OpType, SimGraph, SimNode, TensorMeta

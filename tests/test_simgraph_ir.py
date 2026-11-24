@@ -147,7 +147,6 @@ class TestTensorByteMath(unittest.TestCase):
 
     def test_nbytes_for_each_quant_recipe(self) -> None:
         numel = 4096
-        tensor = TensorMeta("t", [numel], "bf16")
         cases = {
             None: 8192.0,
             "fp4": numel * 0.5,

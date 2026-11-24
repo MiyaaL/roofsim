@@ -20,7 +20,8 @@ omitting any required chip fails loudly.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 #: Accelerators that M2-04 requires the structural matrix to cover.
 REQUIRED_CHIPS: tuple[str, ...] = ("B300", "H200", "H100", "H20")

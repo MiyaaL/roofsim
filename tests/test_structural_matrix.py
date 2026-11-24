@@ -28,7 +28,8 @@ for _p in (str(SRC), str(TESTS)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from fixtures import hardware_matrix, models as fixtures, parallelism_matrix  # noqa: E402
+from fixtures import hardware_matrix, parallelism_matrix  # noqa: E402
+from fixtures import models as fixtures  # noqa: E402
 from roofsim.hardware.topology import ClusterTopology  # noqa: E402
 from roofsim.ir.simgraph import OpType, SimGraph  # noqa: E402
 
