@@ -15,6 +15,22 @@ This repository uses a strict **4-Agent GitHub-Driven Collaborative Workflow** t
 
 ---
 
+## 1.5 Default Agent Runtime & Model Binding
+
+Pinned team defaults live in `configs/agents/agents.default.json` (tracked), while machine-specific paths and private tokens live strictly in `configs/agents/agents.local.json` (**gitignored — NEVER commit**; template at `configs/agents/agents.local.example.json`):
+
+- **MaaS Endpoint**: `https://maas-api.x2robot.com/` (single-line `maas_base_url`)
+- **Agent A (Manager)**: Defaults to the user's **current active session** (`backend = current_session`)
+- **Agent B (QA / Test Runner)**: Local Claude Code → MaaS **DeepSeek** (`deepseek-v4.1-flash-1017`)
+- **Agent C (Implementer / Fixer)**: Local Claude Code → MaaS **DeepSeek** (`deepseek-v4.1-flash-1017`)
+- **Agent D (Independent Verifier & PR)**: Local Claude Code → MaaS **Kimi** (`kimi-k3.1-pro`) — cross-model audit against Agent C
+- **Launcher & Diagnostics**:
+  - `python3 scripts/agent_runner.py show` (secrets strictly redacted)
+  - `python3 scripts/agent_runner.py doctor`
+  - `python3 scripts/agent_runner.py run agent_b|agent_c|agent_d --task "..." [--worktree <dir>] [-p]`
+
+---
+
 ## 2. Issue & PR State Machine
 
 All work is tracked via GitHub Issues, Labels (`.github/labels.json`), Branches, and Pull Requests:

@@ -31,6 +31,29 @@ python scripts/bootstrap_issues.py
 
 ---
 
+## 1.5 Fixed Agent Runtime Config & Launching Agents B/C/D
+
+All agent runtime defaults are pinned in `configs/agents/agents.default.json`:
+- **MaaS Base URL**: `https://maas-api.x2robot.com/`
+- **Agent A**: User's current active session (`current_session`)
+- **Agent B & Agent C**: Local Claude Code + `deepseek-v4.1-flash-1017`
+- **Agent D**: Local Claude Code + `kimi-k3.1-pro`
+
+Private overrides (local paths, optional `maas_auth_token`, `github_token`) go in gitignored `configs/agents/agents.local.json` (copy from `configs/agents/agents.local.example.json`). By default, MaaS authentication inherits cleanly from local `~/.claude/settings.json` without duplicating tokens into the repository.
+
+```bash
+# Inspect merged config (secrets redacted) and check health + gitignore safety
+python3 scripts/agent_runner.py show
+python3 scripts/agent_runner.py doctor
+
+# Launch Agent B / C / D via local Claude Code (add -p for headless non-interactive run, --dry-run to preview)
+python3 scripts/agent_runner.py run agent_b --task "Run full test suite and file GitHub Issues for any failure or coverage gap"
+python3 scripts/agent_runner.py run agent_c --worktree ../roofsim-wt-issue-1 --task "Claim and implement Issue #1"
+python3 scripts/agent_runner.py run agent_d --worktree ../roofsim-verify-1 --task "Independently verify Issue #1 branch and submit linked PR"
+```
+
+---
+
 ## 2. Step-by-Step Lifecycle of an Issue
 
 ### Step 1: Planning & Task Creation (Agent A)

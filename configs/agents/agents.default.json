@@ -1,0 +1,60 @@
+{
+  "schema_version": "0.1",
+  "maas_base_url": "https://maas-api.x2robot.com/",
+  "runtime": {
+    "claude_bin": "claude",
+    "python_bin": "python3",
+    "inherit_claude_settings": "~/.claude/settings.json",
+    "anthropic_custom_headers": "anthropic-version: 2023-06-01",
+    "small_fast_model": "GLM-5.3",
+    "auto_compact_window": 900000,
+    "api_timeout_ms": 600000,
+    "bash_timeout_ms": 600000,
+    "disable_nonessential_traffic": true
+  },
+  "agents": {
+    "agent_a": {
+      "role": "manager",
+      "display_name": "Agent A (Orchestrator / Tech Lead)",
+      "backend": "current_session",
+      "model": "current_session",
+      "model_family": "host_session",
+      "worktree_mode": "main_readonly_or_merge",
+      "prompt_file": "configs/agents/prompts/agent_a.md",
+      "description": "Defaults to the user's current active session; owns global architecture, milestone planning, issue triage, deadlock arbitration, and final PR merge."
+    },
+    "agent_b": {
+      "role": "qa",
+      "display_name": "Agent B (QA & Test Runner)",
+      "backend": "claude_code",
+      "model": "deepseek-v4.1-flash-1017",
+      "model_family": "deepseek",
+      "permission_mode": "bypassPermissions",
+      "worktree_mode": "qa_workspace",
+      "prompt_file": "configs/agents/prompts/agent_b.md",
+      "description": "Runs test suites and structural model matrix; opens reproducible GitHub Issues via scripts/gh_ops.py on failures or coverage gaps."
+    },
+    "agent_c": {
+      "role": "dev",
+      "display_name": "Agent C (Implementer / Fixer)",
+      "backend": "claude_code",
+      "model": "deepseek-v4.1-flash-1017",
+      "model_family": "deepseek",
+      "permission_mode": "bypassPermissions",
+      "worktree_mode": "isolated_branch",
+      "prompt_file": "configs/agents/prompts/agent_c.md",
+      "description": "Claims status:ready-for-dev Issues, diagnoses root causes in isolated branches/worktrees, implements fixes + unit tests, and hands off to Agent D."
+    },
+    "agent_d": {
+      "role": "verifier",
+      "display_name": "Agent D (Independent Verifier & PR Gatekeeper)",
+      "backend": "claude_code",
+      "model": "kimi-k3.1-pro",
+      "model_family": "kimi",
+      "permission_mode": "bypassPermissions",
+      "worktree_mode": "isolated_verify_worktree",
+      "prompt_file": "configs/agents/prompts/agent_d.md",
+      "description": "Independently verifies Agent C branches using cross-family Kimi review, audits architecture boundaries, and submits linked PRs (Closes #N)."
+    }
+  }
+}

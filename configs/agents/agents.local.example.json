@@ -1,0 +1,31 @@
+{
+  "_comment": "Copy to configs/agents/agents.local.json (gitignored). Never commit real tokens or machine-private paths.",
+  "maas_base_url": "https://maas-api.x2robot.com/",
+  "secrets": {
+    "maas_auth_token": "",
+    "maas_auth_token_env": "ANTHROPIC_AUTH_TOKEN",
+    "github_token": "",
+    "github_token_env": "GITHUB_TOKEN"
+  },
+  "github": {
+    "repo": "MiyaaL/roofsim"
+  },
+  "runtime": {
+    "work_host": "maas-3",
+    "repo_dir": "/path/to/roofsim",
+    "claude_bin": "claude",
+    "python_bin": "python3",
+    "inherit_claude_settings": "~/.claude/settings.json"
+  },
+  "agent_overrides": {
+    "agent_b": {
+      "model": "deepseek-v4.1-flash-1017"
+    },
+    "agent_c": {
+      "model": "deepseek-v4.1-flash-1017"
+    },
+    "agent_d": {
+      "model": "kimi-k3.1-pro"
+    }
+  }
+}

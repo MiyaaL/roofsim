@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roofsim.dev/schemas/agents_config.v0.1.schema.json",
+  "title": "RoofSim Multi-Agent Default Configuration",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "maas_base_url",
+    "runtime",
+    "agents"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1"
+    },
+    "maas_base_url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "runtime": {
+      "type": "object",
+      "required": [
+        "claude_bin",
+        "python_bin",
+        "inherit_claude_settings"
+      ],
+      "properties": {
+        "claude_bin": {
+          "type": "string"
+        },
+        "python_bin": {
+          "type": "string"
+        },
+        "inherit_claude_settings": {
+          "type": "string"
+        },
+        "anthropic_custom_headers": {
+          "type": "string"
+        },
+        "small_fast_model": {
+          "type": "string"
+        },
+        "auto_compact_window": {
+          "type": "integer",
+          "minimum": 100000
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "required": [
+        "agent_a",
+        "agent_b",
+        "agent_c",
+        "agent_d"
+      ],
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "role",
+          "backend",
+          "model",
+          "model_family",
+          "prompt_file"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "manager",
+              "qa",
+              "dev",
+              "verifier"
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "current_session",
+              "claude_code"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "model_family": {
+            "type": "string"
+          },
+          "permission_mode": {
+            "type": "string"
+          },
+          "worktree_mode": {
+            "type": "string"
+          },
+          "prompt_file": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

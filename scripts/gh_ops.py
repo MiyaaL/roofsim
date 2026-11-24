@@ -24,6 +24,16 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LABELS_FILE = REPO_ROOT / ".github" / "labels.json"
+LOCAL_AGENT_CONFIG = REPO_ROOT / "configs" / "agents" / "agents.local.json"
+
+
+def _load_local_agent_cfg() -> dict[str, Any]:
+    if LOCAL_AGENT_CONFIG.exists():
+        try:
+            return json.loads(LOCAL_AGENT_CONFIG.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
 STATUS_LABELS = [
     "status:todo",
     "status:ready-for-dev",
@@ -40,6 +50,9 @@ def detect_repo_slug(override: str | None = None) -> str:
     env_repo = os.environ.get("ROOFSIM_GH_REPO", "").strip()
     if env_repo:
         return env_repo
+    local_repo = str(_load_local_agent_cfg().get("github", {}).get("repo", "") or "").strip()
+    if local_repo:
+        return local_repo
     try:
         url = subprocess.check_output(
             ["git", "-C", str(REPO_ROOT), "config", "--get", "remote.origin.url"],
@@ -59,7 +72,13 @@ class GitHubClient:
         self.repo = repo
         self.dry_run = dry_run
         self.gh_bin = shutil.which("gh")
-        self.token = os.environ.get("GITHUB_TOKEN", "").strip()
+        local_secrets = _load_local_agent_cfg().get("secrets", {})
+        token_env = str(local_secrets.get("github_token_env", "GITHUB_TOKEN") or "GITHUB_TOKEN")
+        self.token = (
+            os.environ.get(token_env, "").strip()
+            or os.environ.get("GITHUB_TOKEN", "").strip()
+            or str(local_secrets.get("github_token", "") or "").strip()
+        )
 
     def _ensure_live_auth(self) -> str:
         if self.gh_bin:

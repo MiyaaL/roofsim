@@ -38,3 +38,9 @@ outputs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local private agent configs & secrets (never commit)
+configs/agents/*.local.json
+configs/agents/*.local.yaml
+configs/agents/.env*
+.claude/settings.local.json
