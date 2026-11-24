@@ -14,7 +14,7 @@ A 4-layer hybrid (2 encoder + 2 decoder) model exercising:
 from __future__ import annotations
 
 from roofsim.frontends.spec_builder import SpecGraphBuilder
-from roofsim.ir.simgraph import LayerGroup, OpType, SimNode, TensorMeta, SimGraph
+from roofsim.ir.simgraph import LayerGroup, OpType, SimGraph, SimNode, TensorMeta
 
 try:
     import torch
