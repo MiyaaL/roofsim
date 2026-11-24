@@ -28,6 +28,18 @@ Pinned team defaults live in `configs/agents/agents.default.json` (tracked), whi
   - `python3 scripts/agent_runner.py show` (secrets strictly redacted)
   - `python3 scripts/agent_runner.py doctor`
   - `python3 scripts/agent_runner.py run agent_b|agent_c|agent_d --task "..." [--worktree <dir>] [-p]`
+  - **Issue auto-hydration** (GitHub Issue is the single source of truth):
+    `python3 scripts/agent_runner.py run agent_c --issue 8 -p --receipt --worktree ../.roofsim-worktrees/wt-issue-8`
+    - `--issue <N>` fetches the Issue title/body/labels + the last `--comment-limit` review comments and builds a role-appropriate prompt (dev/fix for B/C, independent verification + `Closes #<N>` PR for D).
+    - `--task "..."` is still honoured and is prepended to the auto-hydrated context.
+    - `-p/--print` always sets `stdin=subprocess.DEVNULL` so parent scripts never lose their piped stdin.
+    - `--receipt` prints a compact (< 15 lines) structured receipt (`issue`, `agent`, `status`, `branch`, `commit_sha`, `files_changed`, `tests_passed`, `pr_url`, `log_path`, `blockers`, secrets redacted) while the full transcript is written to `--log-dir` (default `/tmp/roofsim-agent-logs`).
+- **Deterministic Wave Orchestrator** (`scripts/wave_runner.py`):
+  - `python3 scripts/wave_runner.py --issues 3,4` or `--label status:ready-for-dev`
+  - Creates/resets `wt-issue-<N>`, runs the dev agent (B for QA-only `type:test-gap`/`area:qa` issues, else C), then a clean detached `verify-issue-<N>` worktree for Agent D.
+  - On `status:changes-requested` it loops back to the dev agent (auto-hydrating the latest verifier comments) up to `--max-bounces` (default 2); on exhaustion or fatal error it adds `needs:manager-arbitration` and halts that issue.
+  - Prints one Wave Summary table (`issue | agent | branch | bounces | status | high_risk | pr_url | log_path`); `--summary-json <path>` writes the records. `--dry-run` previews without executing agents.
+  - **`wave_runner.py` NEVER merges PRs.** Agent A / human retains the merge gate.
 
 ---
 
@@ -110,7 +122,14 @@ Before Agent D opens a PR for any Issue, ALL items must pass:
 
 ---
 
-## 6. Escalation & Deadlock Prevention
+## 6. Escalation, Deadlock Prevention & Risk-Tiered Merge Policy
 
-- If an Issue bounces between Agent C and Agent D **more than 2 times** (`status:changes-requested` count >= 2), Agent D MUST add label `needs:manager-arbitration` and ping **Agent A**.
+- If an Issue bounces between Agent C and Agent D **more than 2 times** (`status:changes-requested` count >= 2), Agent D MUST add label `needs:manager-arbitration` and ping **Agent A**. `wave_runner.py` enforces this automatically (`--max-bounces`, default 2).
 - Any change to `schemas/*.schema.json` or core `SimGraph` dataclass fields requires explicit sign-off from **Agent A** before merge.
+
+**Risk-tiered merge policy (Agent A gate):**
+| Tier | Trigger | Policy |
+| :--- | :--- | :--- |
+| **High-risk** | PR touches `schemas/*.schema.json` or `docs/ARCHITECTURE.md` | Requires explicit **Agent A + human** sign-off. `wave_runner.py` sets `high_risk=YES` and never merges it. |
+| **Low-risk** | Verified PR that does not touch the high-risk paths | Agent A may merge after reviewing the compact receipt/verification evidence. |
+| **Never** | Anything | No agent or `wave_runner.py` auto-merges to `main`; the merge gate is always Agent A / human. |

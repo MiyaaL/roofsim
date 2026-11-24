@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +30,248 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "agents" / "agents.default.json"
 LOCAL_CONFIG_PATH = REPO_ROOT / "configs" / "agents" / "agents.local.json"
+SCRIPTS_DIR = Path(__file__).resolve().parent
 SECRET_KEY_HINTS = ("token", "key", "secret", "password", "auth")
+DEFAULT_LOG_DIR = "/tmp/roofsim-agent-logs"
+
+#: Top-level keys of the compact receipt emitted by ``--receipt``.
+RECEIPT_FIELDS = (
+    "issue",
+    "agent",
+    "status",
+    "branch",
+    "commit_sha",
+    "files_changed",
+    "tests_passed",
+    "pr_url",
+    "log_path",
+    "blockers",
+)
+
+_SECRET_PATTERNS = re.compile(
+    r"(ghp_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"sk-[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9._\-]+)"
+)
+_PR_URL_RE = re.compile(r"https://github\.com/[\w./\-]+/pull/\d+")
+
+
+def redact_text(text: Any) -> str:
+    """Redact well-known secret shapes and any live env token values from a string."""
+    if text is None:
+        return ""
+    out = str(text)
+    out = _SECRET_PATTERNS.sub("<REDACTED>", out)
+    for env_name in ("GITHUB_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+        val = os.environ.get(env_name, "").strip()
+        if len(val) >= 8:
+            out = out.replace(val, "<REDACTED>")
+    return out
+
+
+def _clean_receipt_value(value: Any) -> Any:
+    """Make each receipt value single-line and secret-free."""
+    if isinstance(value, list):
+        return [_clean_receipt_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _clean_receipt_value(v) for k, v in value.items()}
+    if isinstance(value, str):
+        return redact_text(" ".join(value.split()))
+    return value
+
+
+def format_receipt(receipt: dict[str, Any]) -> str:
+    """Format the compact receipt as ``< 15`` lines of indented JSON (10 keys -> 12 lines)."""
+    ordered = {key: _clean_receipt_value(receipt.get(key)) for key in RECEIPT_FIELDS}
+    for key, value in receipt.items():
+        if key not in ordered:
+            ordered[key] = _clean_receipt_value(value)
+    text = json.dumps(ordered, indent=2, ensure_ascii=False)
+    # Safety valve: the contract is strictly fewer than 15 lines.
+    if len(text.splitlines()) >= 15:
+        text = json.dumps(ordered, ensure_ascii=False)
+    return text
+
+
+def _git_output(cwd: str, args: list[str]) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except Exception:
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _infer_status(output: str) -> str:
+    for label in (
+        "status:verified",
+        "status:ready-for-review",
+        "status:changes-requested",
+        "status:in-progress",
+        "status:ready-for-dev",
+    ):
+        if label in output:
+            return label
+    if re.search(r"changes requested|changes-requested", output, re.IGNORECASE):
+        return "status:changes-requested"
+    if re.search(r"\bverified\b", output, re.IGNORECASE):
+        return "status:verified"
+    return "unknown"
+
+
+def _infer_tests_passed(output: str) -> str | None:
+    m = re.search(r"Ran (\d+) tests?", output)
+    if m and re.search(r"\bOK\b", output):
+        return f"{m.group(1)} passed"
+    m = re.search(r"(\d+) passed", output)
+    if m:
+        return f"{m.group(1)} passed"
+    return None
+
+
+def build_receipt(
+    *,
+    issue: int | None,
+    agent: str,
+    cwd: str,
+    output: str = "",
+    log_path: str = "",
+    status: str | None = None,
+    branch: str | None = None,
+    commit_sha: str | None = None,
+    files_changed: list[str] | None = None,
+    pr_url: str | None = None,
+    blockers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Derive the compact receipt payload from git state and the captured transcript."""
+    output = output or ""
+    branch = branch if branch is not None else _git_output(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])
+    commit_sha = commit_sha if commit_sha is not None else _git_output(cwd, ["rev-parse", "HEAD"])
+    if files_changed is None:
+        diff = _git_output(cwd, ["diff", "--name-only", "origin/main...HEAD"])
+        if not diff:
+            porcelain = _git_output(cwd, ["status", "--porcelain"])
+            diff = "\n".join(line[3:] for line in porcelain.splitlines() if len(line) > 3)
+        files_changed = [f for f in diff.splitlines() if f.strip()]
+    if pr_url is None:
+        match = _PR_URL_RE.search(output)
+        pr_url = match.group(0) if match else ""
+    if status is None:
+        status = _infer_status(output)
+    if blockers is None:
+        blockers = [
+            line.strip()
+            for line in output.splitlines()
+            if re.search(r"\bBLOCKER\b|^blockers?\s*:", line.strip(), re.IGNORECASE)
+        ]
+    return {
+        "issue": issue,
+        "agent": agent,
+        "status": status,
+        "branch": branch,
+        "commit_sha": commit_sha,
+        "files_changed": files_changed,
+        "tests_passed": _infer_tests_passed(output),
+        "pr_url": pr_url,
+        "log_path": log_path,
+        "blockers": blockers,
+    }
+
+
+def _format_issue_labels(labels: list[Any]) -> str:
+    names = [lb["name"] if isinstance(lb, dict) else str(lb) for lb in labels]
+    return ", ".join(names) if names else "(none)"
+
+
+def resolve_ruff_command(python_bin: str | None = None) -> str:
+    """Prefer the ``ruff`` executable installed beside the configured Python binary."""
+    candidates: list[Path] = []
+    if python_bin and (os.sep in python_bin or "/" in python_bin):
+        candidates.append(Path(python_bin).with_name("ruff"))
+    exe = Path(sys.executable)
+    if exe.name:
+        candidates.append(exe.with_name("ruff"))
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return "ruff"
+
+
+def hydrate_issue_task(
+    issue_num: int,
+    agent_id: str,
+    comment_limit: int = 5,
+    client: Any = None,
+    python_bin: str | None = None,
+) -> str:
+    """Build a role-appropriate prompt from live GitHub Issue state.
+
+    The ``client`` argument is injectable so unit tests can run fully offline.
+    """
+    if client is None:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import gh_ops  # local import keeps agent_runner importable in isolation
+
+        client = gh_ops.GitHubClient(repo=gh_ops.detect_repo_slug())
+
+    issue = client.get_issue(issue_num) or {}
+    comments = client.list_issue_comments(issue_num, limit=comment_limit) or []
+
+    title = str(issue.get("title", "") or "").strip()
+    body = str(issue.get("body", "") or "").strip()
+    labels = _format_issue_labels(issue.get("labels", []) or [])
+
+    comment_lines = []
+    for c in comments:
+        author = c.get("author") or c.get("user", {}).get("login", "") if isinstance(c, dict) else ""
+        body_text = str(c.get("body", "") or "").strip() if isinstance(c, dict) else ""
+        if body_text:
+            comment_lines.append(f"- @{author or 'unknown'}: {body_text}")
+    comment_block = "\n".join(comment_lines) if comment_lines else "- (no review comments yet)"
+
+    header = (
+        f"GitHub Issue #{issue_num}: {title}\n"
+        f"Labels: {labels}\n\n"
+        f"Issue body:\n{body or '(empty)'}\n\n"
+        f"Recent review comments (oldest first, last {comment_limit}):\n{comment_block}\n"
+    )
+
+    ruff_cmd = resolve_ruff_command(python_bin)
+
+    if agent_id != "agent_d":
+        role = (
+            "You are the DEV/FIX agent for this Issue. Work ONLY in your isolated branch/worktree.\n"
+            f"1. Claim the issue if needed:\n"
+            f"   python3 scripts/gh_ops.py claim-issue --issue {issue_num} --agent {agent_id} --branch <branch> --plan \"...\"\n"
+            "2. Diagnose the root cause (zero model hardcoding, no hard PyTorch dependency in core packages).\n"
+            "3. Implement the fix/feature and add thorough unit tests.\n"
+            "4. Run the full test suites and record exact command output.\n"
+            f"   Lint gate (MUST report 0 errors before you commit/push): {ruff_cmd} check src tests scripts\n"
+            "5. Commit, push your branch to origin, and hand off to Agent D:\n"
+            f"   python3 scripts/gh_ops.py mark-review --issue {issue_num} --branch <branch> --summary \"...\"\n"
+            "Do NOT open the final PR and do NOT merge to main — that is Agent D's gate."
+        )
+    else:
+        role = (
+            "You are the INDEPENDENT VERIFIER (Agent D, cross-model audit) for this Issue.\n"
+            f"1. Fetch origin and check out the dev branch in a clean detached worktree (verify-issue-{issue_num}).\n"
+            "2. Reproduce the Issue / acceptance criteria independent of the dev agent.\n"
+            "3. Run the full unittest + pytest suites, the ruff lint gate "
+            f"(`{ruff_cmd} check src tests scripts`), schema/config validation, and architecture audit.\n"
+            "4. If defects remain, reject with a concrete checklist:\n"
+            f"   python3 scripts/gh_ops.py request-changes --issue {issue_num} --reason-file <file>\n"
+            "5. If everything passes (ruff MUST report 0 errors), open the linked PR and mark verified:\n"
+            f"   python3 scripts/gh_ops.py open-pr --issue {issue_num} --head <branch> --base main "
+            f"--title \"... (#{issue_num})\" --body-file <file>\n"
+            f"The PR body MUST include `Closes #{issue_num}` plus exact command outputs."
+        )
+
+    return f"{header}\nInstructions:\n{role}\n"
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -251,13 +494,66 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _write_transcript(
+    log_dir: str,
+    agent: str,
+    issue: int | None,
+    cmd: list[str],
+    stdout: str,
+    stderr: str,
+) -> str:
+    """Persist the full (redacted) transcript to the log dir; return the log path."""
+    out_dir = Path(log_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    tag = f"issue{issue}" if issue else "noissue"
+    log_path = out_dir / f"{agent}-{tag}-{stamp}.log"
+    try:
+        cmd_tail = [redact_text(part) for part in cmd]
+    except Exception:
+        cmd_tail = cmd
+    log_path.write_text(
+        "\n".join(
+            [
+                f"# agent: {agent}",
+                f"# issue: {issue}",
+                f"# cwd: {os.getcwd()}",
+                f"# cmd: {' '.join(cmd_tail)}",
+                "",
+                "===== STDOUT =====",
+                redact_text(stdout or ""),
+                "===== STDERR =====",
+                redact_text(stderr or ""),
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return str(log_path)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     cfg = load_effective_config()
+
+    task = args.task
+    if getattr(args, "issue", None):
+        if args.dry_run:
+            # Dry-run must stay fully offline: never fetch the Issue over the network.
+            hydrated = f"[dry-run] Issue #{args.issue} context not fetched."
+        else:
+            hydrated = hydrate_issue_task(
+                args.issue,
+                args.agent,
+                comment_limit=getattr(args, "comment_limit", 5),
+                python_bin=str(cfg.get("runtime", {}).get("python_bin", "python3")),
+            )
+        task = f"{task}\n\n--- Auto-hydrated Issue #{args.issue} context ---\n{hydrated}" if task else hydrated
+
     try:
         cmd, env, cwd = build_agent_launch_spec(
             args.agent,
             cfg,
-            task=args.task,
+            task=task,
             worktree=args.worktree,
             print_mode=args.print_mode,
             extra_claude_args=args.claude_arg,
@@ -269,6 +565,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.dry_run:
         preview = {
             "agent": args.agent,
+            "issue": getattr(args, "issue", None),
             "cwd": cwd,
             "cmd_head": cmd[:5],
             "model": env["ANTHROPIC_MODEL"],
@@ -277,11 +574,44 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "auth_token_present": bool(env.get("ANTHROPIC_AUTH_TOKEN")),
             "github_token_present": bool(env.get("GITHUB_TOKEN")),
             "print_mode": args.print_mode,
+            "receipt": args.receipt,
+            "stdin": "DEVNULL" if args.print_mode else "inherit",
+            "task_preview": redact_text((task or "")[:160]),
         }
         print("[DRY-RUN]", json.dumps(preview, indent=2, ensure_ascii=False))
         return 0
 
-    proc = subprocess.run(cmd, cwd=cwd, env=env, check=False)
+    log_dir = getattr(args, "log_dir", DEFAULT_LOG_DIR)
+    capture = bool(args.print_mode or args.receipt)
+    # In print mode we must never steal a parent process's piped stdin.
+    stdin = subprocess.DEVNULL if args.print_mode else None
+    run_kwargs: dict[str, Any] = {"cwd": cwd, "env": env, "check": False}
+    if capture:
+        run_kwargs.update({"capture_output": True, "text": True, "stdin": stdin})
+    elif stdin is not None:
+        run_kwargs["stdin"] = stdin
+
+    proc = subprocess.run(cmd, **run_kwargs)
+    stdout = getattr(proc, "stdout", "") or ""
+    stderr = getattr(proc, "stderr", "") or ""
+    log_path = _write_transcript(log_dir, args.agent, getattr(args, "issue", None), cmd, stdout, stderr)
+
+    if args.receipt:
+        receipt = build_receipt(
+            issue=getattr(args, "issue", None),
+            agent=args.agent,
+            cwd=cwd,
+            output=f"{stdout}\n{stderr}",
+            log_path=log_path,
+        )
+        print(format_receipt(receipt))
+    elif capture:
+        # Preserve legacy print-mode streaming while still keeping the transcript on disk.
+        if stdout:
+            sys.stdout.write(stdout)
+        if stderr:
+            sys.stderr.write(stderr)
+
     return int(proc.returncode)
 
 
@@ -299,6 +629,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Launch Agent B / C / D via local Claude Code with pinned MaaS URL & model")
     p_run.add_argument("agent", choices=["agent_a", "agent_b", "agent_c", "agent_d"])
     p_run.add_argument("--task", default=None, help="Initial task prompt to pass to the agent")
+    p_run.add_argument(
+        "--issue",
+        type=int,
+        default=None,
+        help="Auto-hydrate the task prompt from GitHub Issue #N (title, body, labels, recent comments)",
+    )
+    p_run.add_argument(
+        "--comment-limit",
+        type=int,
+        default=5,
+        help="Number of most-recent Issue comments to hydrate into the prompt (default: 5)",
+    )
+    p_run.add_argument(
+        "--log-dir",
+        default=DEFAULT_LOG_DIR,
+        help=f"Directory for full agent transcripts (default: {DEFAULT_LOG_DIR})",
+    )
+    p_run.add_argument(
+        "--receipt",
+        action="store_true",
+        help="Emit a compact <15-line structured receipt instead of the full transcript",
+    )
     p_run.add_argument("--worktree", default=None, help="Isolated git worktree path for execution")
     p_run.add_argument("-p", "--print", dest="print_mode", action="store_true", help="Run Claude Code in non-interactive --print mode")
     p_run.add_argument("--dry-run", action="store_true", help="Preview resolved launch environment without executing")

@@ -16,9 +16,11 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,9 +70,28 @@ def detect_repo_slug(override: str | None = None) -> str:
 
 
 class GitHubClient:
-    def __init__(self, repo: str, dry_run: bool = False) -> None:
+    """Thin GitHub transport with transparent retries on transient REST failures.
+
+    Retries are configurable so unit tests can disable the backoff sleeps entirely
+    (e.g. ``GitHubClient(..., retries=3, backoff=0.0)``).
+    """
+
+    def __init__(
+        self,
+        repo: str,
+        dry_run: bool = False,
+        *,
+        retries: int = 3,
+        timeout: float = 20.0,
+        backoff: float = 0.5,
+        sleep_func: Callable[[float], None] | None = None,
+    ) -> None:
         self.repo = repo
         self.dry_run = dry_run
+        self.retries = max(1, int(retries))
+        self.timeout = timeout
+        self.backoff = max(0.0, float(backoff))
+        self._sleep = sleep_func or time.sleep
         self.gh_bin = shutil.which("gh")
         local_secrets = _load_local_agent_cfg().get("secrets", {})
         token_env = str(local_secrets.get("github_token_env", "GITHUB_TOKEN") or "GITHUB_TOKEN")
@@ -79,6 +100,12 @@ class GitHubClient:
             or os.environ.get("GITHUB_TOKEN", "").strip()
             or str(local_secrets.get("github_token", "") or "").strip()
         )
+
+    def _backoff_sleep(self, attempt: int) -> None:
+        """Short exponential backoff between transient retries (attempt is 0-based)."""
+        delay = self.backoff * (2 ** attempt)
+        if delay > 0:
+            self._sleep(delay)
 
     def _ensure_live_auth(self) -> str:
         if self.gh_bin:
@@ -93,24 +120,137 @@ class GitHubClient:
     def _rest(self, method: str, endpoint: str, payload: dict[str, Any] | None = None) -> Any:
         url = f"https://api.github.com/repos/{self.repo}{endpoint}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(
-            url,
-            data=data,
-            method=method,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {self.token}",
-                "User-Agent": "roofsim-gh-ops",
-                "Content-Type": "application/json",
-            },
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self.token}",
+            "User-Agent": "roofsim-gh-ops",
+            "Content-Type": "application/json",
+        }
+        last_exc: BaseException | None = None
+        for attempt in range(self.retries):
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                # 5xx responses are transient; 4xx are caller errors and must surface immediately.
+                if 500 <= int(exc.code) < 600 and attempt < self.retries - 1:
+                    last_exc = exc
+                    self._backoff_sleep(attempt)
+                    continue
+                raise RuntimeError(
+                    f"GitHub API {method} {endpoint} failed ({exc.code}): {body}"
+                ) from exc
+            except (TimeoutError, urllib.error.URLError) as exc:
+                # NB: HTTPError subclasses URLError, so it is handled above.
+                if attempt < self.retries - 1:
+                    last_exc = exc
+                    self._backoff_sleep(attempt)
+                    continue
+                raise RuntimeError(
+                    f"GitHub API {method} {endpoint} failed after {self.retries} attempt(s): {exc}"
+                ) from exc
+        raise RuntimeError(
+            f"GitHub API {method} {endpoint} failed after {self.retries} attempt(s): {last_exc}"
         )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"GitHub API {method} {endpoint} failed ({exc.code}): {body}") from exc
+
+    @staticmethod
+    def _label_names(raw_labels: Any) -> list[str]:
+        return [lb["name"] if isinstance(lb, dict) else str(lb) for lb in (raw_labels or [])]
+
+    def get_issue(self, issue_num: int) -> dict[str, Any]:
+        """Fetch a single Issue with normalized ``labels`` (list of names)."""
+        if self.dry_run:
+            print(f"[DRY-RUN] Would fetch issue #{issue_num} from {self.repo}")
+            return {"number": issue_num, "title": "", "body": "", "labels": [], "state": "open"}
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            data = json.loads(
+                self._run_gh(["issue", "view", str(issue_num), "--json", "number,title,body,labels,state"])
+                or "{}"
+            )
+        else:
+            data = self._rest("GET", f"/issues/{issue_num}")
+        data = dict(data or {})
+        data["number"] = int(data.get("number", issue_num))
+        data["labels"] = self._label_names(data.get("labels"))
+        return data
+
+    def list_issue_comments(self, issue_num: int, limit: int = 10) -> list[dict[str, Any]]:
+        """Return the most recent ``limit`` comments, oldest-first, normalized."""
+        limit = max(0, int(limit))
+        if self.dry_run:
+            print(f"[DRY-RUN] Would fetch comments for issue #{issue_num} from {self.repo}")
+            return []
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            data = json.loads(
+                self._run_gh(["issue", "view", str(issue_num), "--json", "comments"]) or "{}"
+            )
+            comments = data.get("comments", []) or []
+        else:
+            comments = self._rest("GET", f"/issues/{issue_num}/comments?per_page=100") or []
+        normalized = [
+            {
+                "author": (c.get("author") or {}).get("login") if isinstance(c.get("author"), dict)
+                else (c.get("user") or {}).get("login", ""),
+                "body": c.get("body", ""),
+                "created_at": c.get("created_at", ""),
+            }
+            for c in comments
+        ]
+        return normalized[-limit:] if limit else []
+
+    def find_pr_for_branch(self, head_branch: str) -> dict[str, Any] | None:
+        """Return the first open/closed PR whose head is ``head_branch``, or ``None``."""
+        if self.dry_run:
+            print(f"[DRY-RUN] Would look up PR for branch {head_branch} in {self.repo}")
+            return None
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            items = json.loads(
+                self._run_gh([
+                    "pr", "list", "--head", head_branch, "--state", "all",
+                    "--json", "number,url,title,state,headRefName",
+                ]) or "[]"
+            )
+        else:
+            owner = self.repo.split("/", 1)[0]
+            q = urllib.parse.urlencode({"head": f"{owner}:{head_branch}", "state": "all", "per_page": "10"})
+            items = self._rest("GET", f"/pulls?{q}") or []
+        if not items:
+            return None
+        pr = dict(items[0])
+        pr.setdefault("url", pr.get("html_url", ""))
+        return pr
+
+    def list_pr_files(self, pr_num: int) -> list[str]:
+        """Return changed file paths for a PR (best-effort, empty on dry-run)."""
+        if self.dry_run:
+            print(f"[DRY-RUN] Would list files for PR #{pr_num} in {self.repo}")
+            return []
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            data = json.loads(
+                self._run_gh(["pr", "view", str(pr_num), "--json", "files"]) or "{}"
+            )
+            return [f.get("path", "") for f in data.get("files", []) if f.get("path")]
+        files = self._rest("GET", f"/pulls/{pr_num}/files?per_page=100") or []
+        return [f.get("filename", "") for f in files if f.get("filename")]
+
+    def add_label(self, issue_num: int, label: str) -> None:
+        """Add a single label without changing the existing ``status:*`` label."""
+        if self.dry_run:
+            print(f"[DRY-RUN] Would add label '{label}' to issue #{issue_num} in {self.repo}")
+            return
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            self._run_gh(["issue", "edit", str(issue_num), "--add-label", label])
+        else:
+            self._rest("POST", f"/issues/{issue_num}/labels", {"labels": [label]})
+        print(f"Issue #{issue_num} label added: {label}")
 
     def _run_gh(self, args: list[str]) -> str:
         cmd = [self.gh_bin or "gh", *args]
