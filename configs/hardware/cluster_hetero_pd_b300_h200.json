@@ -1,0 +1,190 @@
+{
+  "schema_version": "0.1",
+  "cluster_id": "hetero-pd-b300-h200-roce",
+  "chip_profiles": {
+    "B300": {
+      "architecture": "blackwell_sm100",
+      "compute_pflops": {
+        "fp4": 10.0,
+        "fp8": 5.0,
+        "bf16": 2.5,
+        "fp16": 2.5,
+        "fp32": 1.25
+      },
+      "precision_capabilities": {
+        "fp4": "native",
+        "fp8": "native",
+        "bf16": "native",
+        "fp32": "native"
+      },
+      "hbm": {
+        "capacity_gb": 288.0,
+        "bandwidth_tbps": 8.0
+      },
+      "sram_mb": 256.0,
+      "launch_overhead_us": 4.0,
+      "efficiency_model": {
+        "mode": "roofline_ideal",
+        "default_compute_eff": 1.0,
+        "default_hbm_eff": 1.0,
+        "calibration_profile": null
+      }
+    },
+    "H200": {
+      "architecture": "hopper_sm90",
+      "compute_pflops": {
+        "fp4": 0.0,
+        "fp8": 1.979,
+        "bf16": 0.989,
+        "fp16": 0.989,
+        "fp32": 0.495
+      },
+      "precision_capabilities": {
+        "fp4": "dequant_to_fp8",
+        "fp8": "native",
+        "bf16": "native",
+        "fp32": "native"
+      },
+      "hbm": {
+        "capacity_gb": 141.0,
+        "bandwidth_tbps": 4.8
+      },
+      "sram_mb": 50.0,
+      "launch_overhead_us": 5.0,
+      "efficiency_model": {
+        "mode": "roofline_ideal",
+        "default_compute_eff": 1.0,
+        "default_hbm_eff": 1.0,
+        "calibration_profile": null
+      }
+    }
+  },
+  "node_profiles": {
+    "hgx-b300-8gpu": {
+      "chip": "B300",
+      "gpus_per_node": 8,
+      "host_ddr": {
+        "capacity_tb": 3.0,
+        "bandwidth_tbps": 1.2288
+      },
+      "pcie": {
+        "unidir_gbps": 64.0,
+        "latency_us": 2.5
+      },
+      "cpu": {
+        "tokenizer_cores": 32,
+        "tokens_per_core_sec": 450000
+      },
+      "intra_node_fabric": {
+        "type": "nvlink5",
+        "unidir_tbps": 0.9,
+        "latency_us": 1.5,
+        "topology": "nvswitch_full"
+      },
+      "monthly_rental_cny": 280000
+    },
+    "hgx-h200-8gpu": {
+      "chip": "H200",
+      "gpus_per_node": 8,
+      "host_ddr": {
+        "capacity_tb": 2.0,
+        "bandwidth_tbps": 0.8192
+      },
+      "pcie": {
+        "unidir_gbps": 64.0,
+        "latency_us": 2.5
+      },
+      "cpu": {
+        "tokenizer_cores": 32,
+        "tokens_per_core_sec": 400000
+      },
+      "intra_node_fabric": {
+        "type": "nvlink4",
+        "unidir_tbps": 0.45,
+        "latency_us": 1.5,
+        "topology": "nvswitch_full"
+      },
+      "monthly_rental_cny": 180000
+    }
+  },
+  "cluster_nodes": [
+    {
+      "id": "node-p0",
+      "kind": "compute_node",
+      "profile": "hgx-b300-8gpu",
+      "count": 1,
+      "attributes": { "roles": ["prefill"], "rack": "rack-p" },
+      "ui_layout": { "x": 160, "y": 200 }
+    },
+    {
+      "id": "node-d0",
+      "kind": "compute_node",
+      "profile": "hgx-h200-8gpu",
+      "count": 1,
+      "attributes": { "roles": ["decode"], "rack": "rack-d" },
+      "ui_layout": { "x": 560, "y": 200 }
+    },
+    {
+      "id": "node-d1",
+      "kind": "compute_node",
+      "profile": "hgx-h200-8gpu",
+      "count": 1,
+      "attributes": { "roles": ["decode"], "rack": "rack-d" },
+      "ui_layout": { "x": 760, "y": 200 }
+    },
+    {
+      "id": "switch-roce-0",
+      "kind": "switch",
+      "attributes": { "ports": 32, "fabric": "roce" },
+      "ui_layout": { "x": 460, "y": 80 }
+    },
+    {
+      "id": "gw-0",
+      "kind": "gateway",
+      "attributes": { "max_rps": 2000, "base_latency_ms": 1.5 },
+      "ui_layout": { "x": 160, "y": 20 }
+    }
+  ],
+  "cluster_links": [
+    {
+      "id": "link-gw-nodep0",
+      "src": "gw-0",
+      "dst": "node-p0",
+      "bidirectional": true,
+      "fabric_type": "ethernet",
+      "bandwidth_gbps": 25.0,
+      "latency_us": 150.0,
+      "oversubscription": 1.0
+    },
+    {
+      "id": "link-nodep0-roce0",
+      "src": "node-p0",
+      "dst": "switch-roce-0",
+      "bidirectional": true,
+      "fabric_type": "roce",
+      "bandwidth_gbps": 400.0,
+      "latency_us": 5.0,
+      "oversubscription": 2.0
+    },
+    {
+      "id": "link-noded0-roce0",
+      "src": "node-d0",
+      "dst": "switch-roce-0",
+      "bidirectional": true,
+      "fabric_type": "roce",
+      "bandwidth_gbps": 400.0,
+      "latency_us": 5.0,
+      "oversubscription": 2.0
+    },
+    {
+      "id": "link-noded1-roce0",
+      "src": "node-d1",
+      "dst": "switch-roce-0",
+      "bidirectional": true,
+      "fabric_type": "roce",
+      "bandwidth_gbps": 400.0,
+      "latency_us": 5.0,
+      "oversubscription": 2.0
+    }
+  ]
+}
