@@ -52,6 +52,61 @@ python3 scripts/agent_runner.py run agent_c --worktree ../roofsim-wt-issue-1 --t
 python3 scripts/agent_runner.py run agent_d --worktree ../roofsim-verify-1 --task "Independently verify Issue #1 branch and submit linked PR"
 ```
 
+### Issue Auto-Hydration (`--issue`) & Compact Receipts (`--receipt`)
+
+Instead of manually pasting an Issue body into `--task`, let the runner hydrate it from GitHub
+(Issue title, body, labels, and the last `--comment-limit` review comments):
+
+```bash
+# Agent C: implement Issue #8 in its isolated worktree, headless
+python3 scripts/agent_runner.py run agent_c --issue 8 -p --receipt \
+  --worktree ../.roofsim-worktrees/wt-issue-8 --log-dir /tmp/roofsim-agent-logs
+
+# Agent D: independently verify Issue #8 and open the linked PR
+python3 scripts/agent_runner.py run agent_d --issue 8 -p --receipt \
+  --worktree ../.roofsim-worktrees/verify-issue-8
+```
+
+- `--issue <N>` builds a role-appropriate prompt: dev/fix workflow for Agent B/C, and independent
+  verification + `Closes #N` PR for Agent D. If `--task` is also supplied it is prepended.
+- `-p/--print` forces `stdin=subprocess.DEVNULL`, so piped parent scripts never lose their stdin.
+- `--receipt` prints a compact **< 15-line** structured receipt
+  (`issue, agent, status, branch, commit_sha, files_changed, tests_passed, pr_url, log_path, blockers`,
+  secrets redacted) and stores the full Claude Code transcript strictly under `--log-dir`
+  (default `/tmp/roofsim-agent-logs`).
+
+---
+
+## 1.6 Deterministic Wave Orchestration (`scripts/wave_runner.py`)
+
+Agent A can offload the repetitive dev → verify → bounce loop for a whole wave of Issues:
+
+```bash
+# Preview the plan for Issues #3 and #4 (no agents launched, no network writes)
+python3 scripts/wave_runner.py --issues 3,4 --dry-run
+
+# Execute a wave selected by Issue numbers or by label
+python3 scripts/wave_runner.py --issues 3,4 --parallel 2 --summary-json /tmp/wave.json
+python3 scripts/wave_runner.py --label status:ready-for-dev --max-bounces 2
+```
+
+Per Issue, `wave_runner.py`:
+1. Picks the dev agent — `agent_b` for QA-only (`type:test-gap` / `role:qa`+`area:qa`) Issues,
+   otherwise `agent_c` — then creates/resets `wt-issue-<N>` and runs it via
+   `agent_runner.py --issue <N> -p --receipt`.
+2. When the Issue reaches `status:ready-for-review`, fetches `origin/<branch>` into a clean
+   detached `verify-issue-<N>` worktree and runs `agent_d` (Kimi, cross-model audit).
+3. On `status:changes-requested`, loops back to the dev agent (auto-hydrating Agent D's latest
+   comments) until `--max-bounces` (default 2). On exhaustion or a fatal error it adds the
+   `needs:manager-arbitration` label via `gh_ops` and halts that Issue cleanly.
+4. On `status:verified`, records the PR URL / changed files and flags `high_risk` when
+   `schemas/*.schema.json` or `docs/ARCHITECTURE.md` are touched.
+5. Prints one Wave Summary table for Agent A:
+   `issue | agent | branch | bounces | status | high_risk | pr_url | log_path`.
+
+**Merge policy:** `wave_runner.py` **never auto-merges**. High-risk verified PRs require explicit
+Agent A + human sign-off; low-risk verified PRs may be merged by Agent A after the receipt review.
+
 ---
 
 ## 2. Step-by-Step Lifecycle of an Issue
