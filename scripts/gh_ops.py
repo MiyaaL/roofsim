@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Unified GitHub operations CLI for RoofSim's 4-Agent workflow (Agents A/B/C/D).
+
+Transport strategy (zero third-party dependencies):
+1. Uses GitHub CLI (`gh`) automatically if installed and authenticated.
+2. Falls back to GitHub REST API v3 using `GITHUB_TOKEN` + `ROOFSIM_GH_REPO` (or git origin URL).
+3. Supports `--dry-run` everywhere for offline / local verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LABELS_FILE = REPO_ROOT / ".github" / "labels.json"
+STATUS_LABELS = [
+    "status:todo",
+    "status:ready-for-dev",
+    "status:in-progress",
+    "status:ready-for-review",
+    "status:changes-requested",
+    "status:verified",
+]
+
+
+def detect_repo_slug(override: str | None = None) -> str:
+    if override:
+        return override.strip()
+    env_repo = os.environ.get("ROOFSIM_GH_REPO", "").strip()
+    if env_repo:
+        return env_repo
+    try:
+        url = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "config", "--get", "remote.origin.url"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "<owner>/roofsim"
+
+
+class GitHubClient:
+    def __init__(self, repo: str, dry_run: bool = False) -> None:
+        self.repo = repo
+        self.dry_run = dry_run
+        self.gh_bin = shutil.which("gh")
+        self.token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+    def _ensure_live_auth(self) -> str:
+        if self.gh_bin:
+            return "gh"
+        if self.token and not self.repo.startswith("<owner>"):
+            return "rest"
+        raise RuntimeError(
+            "No live GitHub transport available. Either install & authenticate `gh` CLI "
+            "or set `GITHUB_TOKEN` and `ROOFSIM_GH_REPO=<owner>/roofsim` (or pass --dry-run)."
+        )
+
+    def _rest(self, method: str, endpoint: str, payload: dict[str, Any] | None = None) -> Any:
+        url = f"https://api.github.com/repos/{self.repo}{endpoint}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "User-Agent": "roofsim-gh-ops",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"GitHub API {method} {endpoint} failed ({exc.code}): {body}") from exc
+
+    def _run_gh(self, args: list[str]) -> str:
+        cmd = [self.gh_bin or "gh", *args]
+        if self.repo and not self.repo.startswith("<owner>"):
+            cmd.extend(["--repo", self.repo])
+        return subprocess.check_output(cmd, text=True).strip()
+
+    def sync_labels(self, labels: list[dict[str, str]]) -> None:
+        if self.dry_run:
+            print(f"[DRY-RUN] Would sync {len(labels)} labels to {self.repo}")
+            return
+        mode = self._ensure_live_auth()
+        for lb in labels:
+            if mode == "gh":
+                self._run_gh([
+                    "label", "create", lb["name"],
+                    "--color", lb["color"],
+                    "--description", lb["description"],
+                    "--force",
+                ])
+            else:
+                encoded = urllib.parse.quote(lb["name"], safe="")
+                try:
+                    self._rest("PATCH", f"/labels/{encoded}", {
+                        "new_name": lb["name"],
+                        "color": lb["color"],
+                        "description": lb["description"],
+                    })
+                except RuntimeError:
+                    self._rest("POST", "/labels", lb)
+        print(f"Synced {len(labels)} labels to {self.repo}.")
+
+    def create_issue(self, title: str, body: str, labels: list[str]) -> dict[str, Any]:
+        if self.dry_run:
+            out = {"repo": self.repo, "action": "create-issue", "title": title, "labels": labels}
+            print("[DRY-RUN]", json.dumps(out, ensure_ascii=False))
+            return out
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            cmd = ["issue", "create", "--title", title, "--body", body]
+            for lb in labels:
+                cmd.extend(["--label", lb])
+            url = self._run_gh(cmd)
+            print(url)
+            return {"url": url}
+        res = self._rest("POST", "/issues", {"title": title, "body": body, "labels": labels})
+        print(f"Created Issue #{res.get('number')}: {res.get('html_url')}")
+        return res
+
+    def list_issues(self, label: str | None = None, state: str = "open") -> list[dict[str, Any]]:
+        if self.dry_run:
+            print(f"[DRY-RUN] Would list {state} issues in {self.repo} (label={label or '*'})")
+            return []
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            cmd = ["issue", "list", "--state", state, "--json", "number,title,labels,url"]
+            if label:
+                cmd.extend(["--label", label])
+            items = json.loads(self._run_gh(cmd) or "[]")
+        else:
+            params = {"state": state, "per_page": "100"}
+            if label:
+                params["labels"] = label
+            q = urllib.parse.urlencode(params)
+            raw_items = self._rest("GET", f"/issues?{q}")
+            items = [i for i in raw_items if "pull_request" not in i]
+        for it in items:
+            lbs = [x["name"] if isinstance(x, dict) else str(x) for x in it.get("labels", [])]
+            print(f"#{it['number']}  {it['title']}  [{', '.join(lbs)}]")
+        return items
+
+    def transition_issue(
+        self,
+        issue_num: int,
+        new_status: str,
+        comment: str,
+        extra_labels: list[str] | None = None,
+    ) -> None:
+        add_labels = [new_status, *(extra_labels or [])]
+        remove_labels = [s for s in STATUS_LABELS if s != new_status]
+        if self.dry_run:
+            print(
+                "[DRY-RUN]",
+                json.dumps(
+                    {
+                        "repo": self.repo,
+                        "issue": issue_num,
+                        "add_labels": add_labels,
+                        "remove_labels": remove_labels,
+                        "comment_preview": comment[:120],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            return
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            self._run_gh(["issue", "comment", str(issue_num), "--body", comment])
+            cmd = ["issue", "edit", str(issue_num)]
+            for lb in add_labels:
+                cmd.extend(["--add-label", lb])
+            for lb in remove_labels:
+                cmd.extend(["--remove-label", lb])
+            self._run_gh(cmd)
+        else:
+            self._rest("POST", f"/issues/{issue_num}/comments", {"body": comment})
+            issue_data = self._rest("GET", f"/issues/{issue_num}")
+            cur = {lb["name"] for lb in issue_data.get("labels", [])}
+            updated = sorted((cur - set(remove_labels)) | set(add_labels))
+            self._rest("PATCH", f"/issues/{issue_num}", {"labels": updated})
+        print(f"Issue #{issue_num} transitioned -> {new_status}")
+
+    def open_pr(
+        self,
+        issue_num: int,
+        head: str,
+        base: str,
+        title: str,
+        body: str,
+    ) -> dict[str, Any]:
+        if f"Closes #{issue_num}" not in body:
+            body = f"Closes #{issue_num}\n\n" + body
+        if self.dry_run:
+            out = {
+                "repo": self.repo,
+                "action": "open-pr",
+                "issue": issue_num,
+                "head": head,
+                "base": base,
+                "title": title,
+            }
+            print("[DRY-RUN]", json.dumps(out, ensure_ascii=False))
+            return out
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            pr_url = self._run_gh([
+                "pr", "create",
+                "--head", head,
+                "--base", base,
+                "--title", title,
+                "--body", body,
+            ])
+            self.transition_issue(
+                issue_num,
+                "status:verified",
+                f"[Agent D] Independent verification passed. Linked PR opened: {pr_url}",
+                extra_labels=["role:verifier"],
+            )
+            print(pr_url)
+            return {"url": pr_url}
+        res = self._rest("POST", "/pulls", {"title": title, "head": head, "base": base, "body": body})
+        pr_url = res.get("html_url", "")
+        self.transition_issue(
+            issue_num,
+            "status:verified",
+            f"[Agent D] Independent verification passed. Linked PR opened: {pr_url}",
+            extra_labels=["role:verifier"],
+        )
+        print(f"Opened PR #{res.get('number')}: {pr_url}")
+        return res
+
+
+def _read_text(inline: str | None, file_path: str | None, default: str = "") -> str:
+    if file_path:
+        return Path(file_path).read_text(encoding="utf-8")
+    return inline if inline is not None else default
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="RoofSim 4-Agent GitHub operations helper")
+    p.add_argument("--repo", help="GitHub repo slug <owner>/<repo> (defaults to ROOFSIM_GH_REPO or git origin)")
+    p.add_argument("--dry-run", action="store_true", help="Print intended GitHub actions without network calls")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("sync-labels", help="[Agent A] Sync .github/labels.json to GitHub")
+
+    p_list = sub.add_parser("list-issues", help="List open GitHub issues optionally filtered by label")
+    p_list.add_argument("--label", default=None)
+    p_list.add_argument("--state", default="open")
+
+    p_new = sub.add_parser("create-issue", help="[Agent A / Agent B] Create a structured Issue")
+    p_new.add_argument("--type", choices=["bug", "test-gap", "feature", "architecture"], required=True)
+    p_new.add_argument("--area", required=True, help="Area suffix, e.g. ir, fx-frontend, cost-model, qa")
+    p_new.add_argument("--priority", choices=["p0", "p1", "p2"], default="p1")
+    p_new.add_argument("--ready", action="store_true", help="Mark immediately as status:ready-for-dev")
+    p_new.add_argument("--title", required=True)
+    p_new.add_argument("--body", default=None)
+    p_new.add_argument("--body-file", default=None)
+
+    p_claim = sub.add_parser("claim-issue", help="[Agent C] Claim an issue and move to status:in-progress")
+    p_claim.add_argument("--issue", type=int, required=True)
+    p_claim.add_argument("--agent", default="agent-c")
+    p_claim.add_argument("--branch", required=True)
+    p_claim.add_argument("--plan", default="Diagnosing root cause and preparing isolated fix + unit tests.")
+
+    p_rev = sub.add_parser("mark-review", help="[Agent C] Hand off pushed branch to Agent D for verification")
+    p_rev.add_argument("--issue", type=int, required=True)
+    p_rev.add_argument("--branch", required=True)
+    p_rev.add_argument("--summary", required=True)
+
+    p_chg = sub.add_parser("request-changes", help="[Agent D] Reject verification and return Issue to Agent C")
+    p_chg.add_argument("--issue", type=int, required=True)
+    p_chg.add_argument("--reason", default=None)
+    p_chg.add_argument("--reason-file", default=None)
+    p_chg.add_argument("--escalate", action="store_true", help="Add needs:manager-arbitration (>2 loops)")
+
+    p_pr = sub.add_parser("open-pr", help="[Agent D] Open linked PR (Closes #N) after independent verification")
+    p_pr.add_argument("--issue", type=int, required=True)
+    p_pr.add_argument("--head", required=True)
+    p_pr.add_argument("--base", default="main")
+    p_pr.add_argument("--title", required=True)
+    p_pr.add_argument("--body", default=None)
+    p_pr.add_argument("--body-file", default=None)
+
+    sub.add_parser("status", help="[Agent A] Show board status summary across status:* labels")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    client = GitHubClient(repo=detect_repo_slug(args.repo), dry_run=args.dry_run)
+
+    if args.cmd == "sync-labels":
+        labels = json.loads(LABELS_FILE.read_text(encoding="utf-8"))
+        client.sync_labels(labels)
+    elif args.cmd == "list-issues":
+        client.list_issues(label=args.label, state=args.state)
+    elif args.cmd == "create-issue":
+        role_label = "role:qa" if args.type in ("bug", "test-gap") else "role:manager"
+        status_label = "status:ready-for-dev" if args.ready else "status:todo"
+        labels = [f"type:{args.type}", f"area:{args.area}", f"priority:{args.priority}", status_label, role_label]
+        body = _read_text(args.body, args.body_file)
+        client.create_issue(args.title, body, labels)
+    elif args.cmd == "claim-issue":
+        comment = f"[{args.agent}] Claimed Issue #{args.issue}.\n- Working branch: `{args.branch}`\n- Plan: {args.plan}"
+        client.transition_issue(args.issue, "status:in-progress", comment, extra_labels=["role:dev"])
+    elif args.cmd == "mark-review":
+        comment = (
+            f"[Agent C] Implementation pushed on branch `{args.branch}` and ready for independent verification by Agent D.\n\n"
+            f"Summary:\n{args.summary}"
+        )
+        client.transition_issue(args.issue, "status:ready-for-review", comment, extra_labels=["role:verifier"])
+    elif args.cmd == "request-changes":
+        reason = _read_text(args.reason, args.reason_file, default="Verification failed; see review notes.")
+        extra = ["needs:manager-arbitration"] if args.escalate else []
+        comment = f"[Agent D] Verification FAILED — returning to Agent C.\n\n{reason}"
+        client.transition_issue(args.issue, "status:changes-requested", comment, extra_labels=extra)
+    elif args.cmd == "open-pr":
+        body = _read_text(args.body, args.body_file, default=f"Closes #{args.issue}\n\nVerified by Agent D.")
+        client.open_pr(args.issue, args.head, args.base, args.title, body)
+    elif args.cmd == "status":
+        for st in STATUS_LABELS:
+            print(f"\n=== {st} ===")
+            client.list_issues(label=st)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

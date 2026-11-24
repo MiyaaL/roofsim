@@ -1,0 +1,33 @@
+name: Milestone / Feature Task (Agent A)
+description: Architecture or feature task decomposed by Agent A (Orchestrator)
+title: "[Task] "
+labels: ["type:feature", "status:ready-for-dev", "role:manager"]
+body:
+  - type: input
+    id: milestone
+    attributes:
+      label: Milestone Reference
+      placeholder: "e.g. M1-01"
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Objective & Scope
+      description: What this task delivers and explicit out-of-scope boundaries.
+    validations:
+      required: true
+  - type: textarea
+    id: contracts
+    attributes:
+      label: Architecture & Schema Contracts
+      description: Files, interfaces, or JSON Schemas touched. Must comply with docs/ARCHITECTURE.md.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria & Required Tests (Verified by Agent D)
+      description: Exact tests and invariants required to pass before PR submission.
+    validations:
+      required: true

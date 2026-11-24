@@ -1,0 +1,126 @@
+# RoofSim 4-Agent GitHub Collaborative Playbook
+
+This playbook defines the concrete operational procedures and prompt briefs for **Agent A (Manager)**, **Agent B (QA/Tester)**, **Agent C (Implementer)**, and **Agent D (Verifier & PR Submitter)**.
+
+---
+
+## 1. Prerequisites for Live GitHub Sync
+
+Once you create the remote repository on GitHub (e.g., `https://github.com/<owner>/roofsim.git`):
+
+```bash
+cd C:\Users\Administrator\Desktop\codes\roofsim
+git remote add origin https://github.com/<owner>/roofsim.git
+git push -u origin main
+```
+
+Choose **one** GitHub authentication method for `scripts/gh_ops.py`:
+- **Option 1 (Recommended)**: Install GitHub CLI (`gh`) and run `gh auth login`.
+- **Option 2 (Zero-CLI fallback)**: Export a Personal Access Token (`repo` scope) as environment variable `GITHUB_TOKEN`:
+  ```powershell
+  $env:GITHUB_TOKEN = "ghp_xxxxxxxxxxxx"
+  $env:ROOFSIM_GH_REPO = "<owner>/roofsim"
+  ```
+
+Then initialize labels and Milestone M1 issues (Agent A):
+```bash
+python scripts/gh_ops.py sync-labels
+python scripts/bootstrap_issues.py --dry-run
+python scripts/bootstrap_issues.py
+```
+
+---
+
+## 2. Step-by-Step Lifecycle of an Issue
+
+### Step 1: Planning & Task Creation (Agent A)
+- Agent A reads `docs/ROADMAP.md` and `docs/ARCHITECTURE.md`, breaks work into atomic Issues with clear acceptance criteria, and labels them `status:ready-for-dev` + `area:*` + `priority:*`.
+
+### Step 2: Test Execution & Bug Reporting (Agent B)
+- Agent B pulls latest `main` and runs the test matrix:
+  ```bash
+  python -m unittest discover -s tests -v
+  # or once pytest is installed:
+  pytest -v
+  ```
+- When a test fails, numerical assertion drifts, or a structural coverage gap is found, Agent B files a structured GitHub Issue using `.github/ISSUE_TEMPLATE/bug_report.yml` fields via:
+  ```bash
+  python scripts/gh_ops.py create-issue \
+    --type bug \
+    --area cost-model \
+    --priority p1 \
+    --ready \
+    --title "[Bug] FP4 dequant fallback missing on SM90 chip profile" \
+    --body-file bug_report.md
+  ```
+
+### Step 3: Claim, Isolate, Diagnose & Fix (Agent C)
+1. Find open `status:ready-for-dev` issues:
+   ```bash
+   python scripts/gh_ops.py list-issues --label status:ready-for-dev
+   ```
+2. Claim the issue and create an isolated branch/worktree:
+   ```bash
+   python scripts/gh_ops.py claim-issue --issue 12 --agent agent-c --branch fix/issue-12-sm90-fp4
+   git worktree add ../roofsim-wt-issue-12 -b fix/issue-12-sm90-fp4 origin/main
+   ```
+3. Diagnose root cause, implement fix + unit tests, run local checks, commit & push:
+   ```bash
+   git push -u origin fix/issue-12-sm90-fp4
+   ```
+4. Hand off to Agent D:
+   ```bash
+   python scripts/gh_ops.py mark-review \
+     --issue 12 \
+     --branch fix/issue-12-sm90-fp4 \
+     --summary "Root cause: ... | Fix: ... | Local tests: 24/24 passed"
+   ```
+
+### Step 4: Independent Verification & Linked PR Submission (Agent D)
+1. Watch `status:ready-for-review` issues:
+   ```bash
+   python scripts/gh_ops.py list-issues --label status:ready-for-review
+   ```
+2. Check out Agent C's branch in Agent D's own isolated worktree:
+   ```bash
+   git fetch origin
+   git worktree add ../roofsim-verify-12 origin/fix/issue-12-sm90-fp4
+   ```
+3. Run independent verification:
+   - Reproduce Agent B's failing test / acceptance criteria.
+   - Run full regression suite (`unittest` / `pytest`), linter (`ruff`), schema checks.
+   - Audit diff against `docs/ARCHITECTURE.md` (no model hardcoding, no core PyTorch lock-in).
+4. **If defects remain**:
+   ```bash
+   python scripts/gh_ops.py request-changes --issue 12 --reason-file review_defects.md
+   ```
+   *(If bounce count >= 2, add `--escalate` to notify Agent A.)*
+5. **If all checks pass**: Open the linked PR (`Closes #12`) and mark `status:verified`:
+   ```bash
+   python scripts/gh_ops.py open-pr \
+     --issue 12 \
+     --head fix/issue-12-sm90-fp4 \
+     --base main \
+     --title "fix(cost): handle FP4 dequant fallback on SM90 (#12)" \
+     --body-file pr_verification.md
+   ```
+
+### Step 5: Merge & Post-Merge Regression (Agent A -> Agent B)
+- Agent A (or human maintainer) reviews the verified PR and merges to `main`.
+- GitHub auto-closes `#12` via `Closes #12`, and Agent B runs post-merge regression.
+
+---
+
+## 3. Ready-to-Use Multi-Agent Role Briefs
+
+### Agent A (Manager / Coordinator)
+> You are **Agent A (Tech Lead & Orchestrator)** for `roofsim`. Read `AGENTS.md`, `docs/ARCHITECTURE.md`, and `docs/ROADMAP.md`. Own global architecture coherence, schema versioning, Milestone/Issue planning, deadlock arbitration (>2 review loops), and final PR merge gating. Never bypass the QA/Verifier workflow.
+
+### Agent B (QA / Test Runner)
+> You are **Agent B (QA & Test Runner)** for `roofsim`. Read `AGENTS.md` and `tests/`. Maintain the structural model coverage matrix (Dense GQA, Sparse MoE, MLA/Sparse, VLM) and hardware/topology regression suite. Execute test runs, validate schemas, and file reproducible GitHub Issues via `scripts/gh_ops.py` for any failure or coverage gap. Never edit `src/roofsim/**`.
+
+### Agent C (Implementer / Fixer)
+> You are **Agent C (Implementer)** for `roofsim`. Read `AGENTS.md` and `docs/ARCHITECTURE.md`. Claim `status:ready-for-dev` Issues via `scripts/gh_ops.py`, work strictly in an isolated branch/worktree (`fix/issue-<id>-...` or `feat/issue-<id>-...`), diagnose root causes, write clean general code + tests, push your branch, and transition the Issue to `status:ready-for-review` for Agent D. Never merge to `main` or open the final verified PR yourself.
+
+### Agent D (Verifier & PR Gatekeeper)
+> You are **Agent D (Independent Verifier & PR Submitter)** for `roofsim`. Read `AGENTS.md` and `docs/ARCHITECTURE.md`. Pick up `status:ready-for-review` Issues, independently check out Agent C's branch in a clean worktree, reproduce the Issue, run full tests/lint/schema checks, and audit architecture boundaries. Either reject with a concrete defect checklist (`request-changes`) or submit the linked PR (`open-pr` with `Closes #<id>` and full verification evidence).

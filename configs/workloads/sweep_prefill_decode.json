@@ -1,0 +1,45 @@
+{
+  "schema_version": "0.1",
+  "workload_id": "baseline-prefill-decode-sweep",
+  "mode": "sweep",
+  "scenarios": [
+    {
+      "name": "prefill_32k_cold",
+      "phase": "prefill",
+      "context_len": 32768,
+      "new_input_len": 32768,
+      "batch_size_per_gpu": 1,
+      "output_len": 16,
+      "prefix_hit_rate": 0.0
+    },
+    {
+      "name": "decode_32k_bs16",
+      "phase": "decode",
+      "context_len": 32768,
+      "new_input_len": 1,
+      "batch_size_per_gpu": 16,
+      "output_len": 1024,
+      "prefix_hit_rate": 0.0,
+      "slo": {
+        "tpot_p50_ms": 50.0
+      }
+    }
+  ],
+  "dynamic_stats": {
+    "moe_routing": {
+      "distribution": "uniform",
+      "skew_factor": 1.0
+    },
+    "spec_decode": {
+      "enabled": false,
+      "draft_tokens": 0,
+      "mean_accept_tokens": 1.0
+    }
+  },
+  "pricing": {
+    "utilization": 0.5,
+    "input_miss_cny_m": 2.0,
+    "input_hit_cny_m": 0.04,
+    "output_cny_m": 8.0
+  }
+}

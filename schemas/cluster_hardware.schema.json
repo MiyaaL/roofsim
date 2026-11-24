@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roofsim.dev/schemas/cluster_hardware.v0.1.schema.json",
+  "title": "RoofSim Hierarchical Cluster Hardware & Network Topology",
+  "type": "object",
+  "required": ["schema_version", "cluster_id", "chip_profiles", "node_profiles", "cluster_nodes", "cluster_links"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "0.1" },
+    "cluster_id": { "type": "string", "minLength": 1 },
+    "chip_profiles": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["compute_pflops", "hbm"],
+        "properties": {
+          "architecture": { "type": "string" },
+          "compute_pflops": {
+            "type": "object",
+            "properties": {
+              "fp4": { "type": "number", "minimum": 0 },
+              "fp8": { "type": "number", "minimum": 0 },
+              "bf16": { "type": "number", "minimum": 0 },
+              "fp16": { "type": "number", "minimum": 0 },
+              "fp32": { "type": "number", "minimum": 0 },
+              "int8": { "type": "number", "minimum": 0 }
+            }
+          },
+          "precision_capabilities": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": ["native", "dequant_to_fp8", "dequant_to_bf16", "unsupported"]
+            }
+          },
+          "hbm": {
+            "type": "object",
+            "required": ["capacity_gb", "bandwidth_tbps"],
+            "properties": {
+              "capacity_gb": { "type": "number", "exclusiveMinimum": 0 },
+              "bandwidth_tbps": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          },
+          "sram_mb": { "type": "number", "minimum": 0 },
+          "launch_overhead_us": { "type": "number", "minimum": 0 },
+          "efficiency_model": {
+            "type": "object",
+            "properties": {
+              "mode": { "type": "string", "enum": ["roofline_ideal", "calibrated_table", "parametric"] },
+              "default_compute_eff": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+              "default_hbm_eff": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+              "calibration_profile": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "node_profiles": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["chip", "gpus_per_node", "host_ddr", "intra_node_fabric"],
+        "properties": {
+          "chip": { "type": "string" },
+          "gpus_per_node": { "type": "integer", "minimum": 1 },
+          "host_ddr": {
+            "type": "object",
+            "required": ["capacity_tb", "bandwidth_tbps"],
+            "properties": {
+              "capacity_tb": { "type": "number", "minimum": 0 },
+              "bandwidth_tbps": { "type": "number", "minimum": 0 }
+            }
+          },
+          "pcie": {
+            "type": "object",
+            "properties": {
+              "unidir_gbps": { "type": "number", "minimum": 0 },
+              "latency_us": { "type": "number", "minimum": 0 }
+            }
+          },
+          "cpu": {
+            "type": "object",
+            "properties": {
+              "tokenizer_cores": { "type": "integer", "minimum": 1 },
+              "tokens_per_core_sec": { "type": "number", "minimum": 0 }
+            }
+          },
+          "intra_node_fabric": {
+            "type": "object",
+            "required": ["type", "unidir_tbps", "latency_us", "topology"],
+            "properties": {
+              "type": { "type": "string" },
+              "unidir_tbps": { "type": "number", "minimum": 0 },
+              "latency_us": { "type": "number", "minimum": 0 },
+              "topology": { "type": "string", "enum": ["nvswitch_full", "ring", "mesh", "pcie_tree"] }
+            }
+          },
+          "monthly_rental_cny": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "cluster_nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "kind"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["compute_node", "gateway", "kv_storage", "switch"] },
+          "profile": { "type": "string" },
+          "count": { "type": "integer", "minimum": 1 },
+          "attributes": { "type": "object" },
+          "ui_layout": {
+            "type": "object",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "cluster_links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "src", "dst", "fabric_type", "bandwidth_gbps", "latency_us"],
+        "properties": {
+          "id": { "type": "string" },
+          "src": { "type": "string" },
+          "dst": { "type": "string" },
+          "bidirectional": { "type": "boolean" },
+          "fabric_type": { "type": "string", "enum": ["nvlink", "ib", "roce", "pcie", "ethernet", "storage_fabric"] },
+          "bandwidth_gbps": { "type": "number", "exclusiveMinimum": 0 },
+          "latency_us": { "type": "number", "minimum": 0 },
+          "oversubscription": { "type": "number", "minimum": 1.0 }
+        }
+      }
+    }
+  }
+}

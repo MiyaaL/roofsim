@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Node / Web GUI (Step 2)
+web/node_modules/
+web/dist/
+web/.vite/
+*.log
+
+# Local simulation outputs & scratch traces
+outputs/
+*.perfetto.json
+*.xlsx
+!configs/**/*.json
+
+# Secrets & local env
+.env
+.env.local
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

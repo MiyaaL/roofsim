@@ -1,0 +1,35 @@
+name: RoofSim CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  core-checks:
+    name: Core Unit Tests & Schema Validation (No-Torch Core)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run pure-stdlib bootstrap & unit tests (verifies zero hard dependency)
+        run: |
+          PYTHONPATH=src python -m unittest discover -s tests -v
+      - name: Install dev extras & run pytest + ruff
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          ruff check src tests scripts
+          pytest -v
+      - name: Validate sample configs via CLI
+        run: |
+          roofsim validate \
+            configs/hardware/cluster_b300_single_node.json \
+            configs/deployments/pd_dep4_megamoe.json \
+            configs/workloads/sweep_prefill_decode.json

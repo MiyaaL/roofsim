@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Multi-Agent Workflow Guide
+    url: https://github.com/
+    about: Refer to AGENTS.md and docs/MULTI_AGENT_WORKFLOW.md for 4-Agent collaboration rules.

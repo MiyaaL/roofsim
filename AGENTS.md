@@ -1,0 +1,100 @@
+# RoofSim Multi-Agent Collaborative Development Constitution (`AGENTS.md`)
+
+This repository uses a strict **4-Agent GitHub-Driven Collaborative Workflow** to keep architecture coherent, prevent merge conflicts, and guarantee that every defect or feature lands with independent verification.
+
+---
+
+## 1. Agent Roster & Responsibilities
+
+| Agent | Role | Owns | Must NOT Do |
+| :--- | :--- | :--- | :--- |
+| **Agent A** | **Orchestrator / Tech Lead** (`role:manager`) | `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, Milestones, Epic/Task Issue breakdown, cross-module schema arbitration, final PR merge to `main`, cycle-breaking when an Issue bounces >2 rounds. | Do NOT push feature/fix code directly to `main`; do NOT self-verify Agent C's code on behalf of Agent D. |
+| **Agent B** | **QA & Test Runner** (`role:qa`) | `tests/**`, structural model coverage matrix (Dense GQA / Sparse MoE / MLA-Sparse / VLM), regression suites, schema & invariant checks. Runs tests and files structured **GitHub Issues** for every failure, numerical drift, or coverage gap. | Do NOT edit `src/roofsim/**` implementation code; do NOT close Issues before verified PR merge. |
+| **Agent C** | **Implementer / Fixer** (`role:dev`) | Feature/fix branches (`feat/issue-<id>-<slug>`, `fix/issue-<id>-<slug>`) in isolated git worktrees. Claims `status:ready-for-dev` Issues, performs root-cause analysis, implements changes + unit tests, pushes branch, and requests verification. | Do NOT push directly to `main`; do NOT open the final verified PR or bypass Agent D's review. |
+| **Agent D** | **Verifier & PR Gatekeeper** (`role:verifier`) | Independent branch checkout, reproduction of Agent B's failing case, full test & lint regression, architecture/schema conformance audit. Rejects back to Agent C with actionable defects OR opens the **linked PR (`Closes #<id>`)** with verification evidence. | Do NOT rewrite large chunks of Agent C's code directly (return to C to preserve clean ownership); do NOT self-merge to `main` without Agent A / human sign-off. |
+
+---
+
+## 2. Issue & PR State Machine
+
+All work is tracked via GitHub Issues, Labels (`.github/labels.json`), Branches, and Pull Requests:
+
+```text
+[Agent A creates Milestone/Task Issue]   OR   [Agent B detects failure & opens Bug/Gap Issue]
+                │                                                    │
+                └──────────────────────────┬─────────────────────────┘
+                                           ▼
+                                  status:ready-for-dev
+                                           │  (Agent C claims via comment + label switch)
+                                           ▼
+                                   status:in-progress
+                                           │  (Agent C implements on isolated branch, pushes, posts self-test log)
+                                           ▼
+                                 status:ready-for-review
+                                           │  (Agent D independently checks out branch & verifies)
+                         ┌─────────────────┴─────────────────┐
+                         ▼ (Defects found)                   ▼ (All checks pass)
+             status:changes-requested                  status:verified
+             (Agent D posts checklist;                 (Agent D opens linked PR with
+              back to Agent C. >2 loops                 "Closes #<id>" & evidence table)
+              triggers Agent A arbitration)                          │
+                                                                     ▼
+                                                        [Agent A / Human merges PR]
+                                                                     │
+                                                                     ▼
+                                                        [Agent B runs post-merge regression]
+```
+
+---
+
+## 3. Branching, Worktree & Commit Conventions
+
+1. **Main Branch Protection**: `main` is always green and merge-only via verified PRs.
+2. **Isolated Worktrees**: Agent C and Agent D MUST operate in separate git worktrees (or Swarm `workspace: "share"`) so file edits, test artifacts, and checkouts never collide.
+3. **Branch Naming**:
+   - Features: `feat/issue-<num>-<short-kebab-slug>`
+   - Bug fixes: `fix/issue-<num>-<short-kebab-slug>`
+   - Tests/QA: `test/issue-<num>-<short-kebab-slug>`
+   - Docs/Infra: `chore/issue-<num>-<short-kebab-slug>`
+4. **Conventional Commits**:
+   - `feat(ir): add canonical MLA attention attributes`
+   - `fix(cost): handle dequantization fallback for FP4 weights on SM90`
+   - `test(qa): add mini Sparse MoE structural coverage case`
+   - `docs(arch): document Layer-Template Folding contract`
+
+---
+
+## 4. Standard GitHub Operations Tooling (`scripts/gh_ops.py`)
+
+All four agents should interact with GitHub through the unified script `scripts/gh_ops.py` (which uses `gh` CLI when available, and automatically falls back to GitHub REST API via `GITHUB_TOKEN`, with `--dry-run` support for local validation):
+
+- **Agent A**:
+  - `python scripts/gh_ops.py sync-labels` — create/update standard labels from `.github/labels.json`
+  - `python scripts/gh_ops.py create-issue --type feature --area ir --priority p0 --title "..." --body-file ...`
+  - `python scripts/gh_ops.py status` — view board summary by `status:*` label
+- **Agent B**:
+  - `python scripts/gh_ops.py create-issue --type bug --area cost-model --priority p1 --ready --title "..." --body-file ...`
+- **Agent C**:
+  - `python scripts/gh_ops.py claim-issue --issue 12 --agent agent-c --branch fix/issue-12-foo`
+  - `python scripts/gh_ops.py mark-review --issue 12 --branch fix/issue-12-foo --summary "..."`
+- **Agent D**:
+  - `python scripts/gh_ops.py request-changes --issue 12 --reason-file ...`
+  - `python scripts/gh_ops.py open-pr --issue 12 --head fix/issue-12-foo --base main --title "..." --body-file ...`
+
+---
+
+## 5. Verification Bar (Agent D Checklist)
+
+Before Agent D opens a PR for any Issue, ALL items must pass:
+1. Original reproduction case from the Issue now passes cleanly.
+2. Full test suite passes (`python -m unittest discover -s tests` and/or `pytest`).
+3. JSON Schemas (`schemas/*.schema.json`) and sample configs (`configs/**/*.json`) validate cleanly.
+4. No architecture boundary violations (e.g., core simulation engine must NOT introduce hard runtime dependency on PyTorch or GPU drivers; model-specific hacks must NOT leak into canonical IR).
+5. PR description includes `Closes #<issue_id>`, root cause, change summary, and exact command outputs.
+
+---
+
+## 6. Escalation & Deadlock Prevention
+
+- If an Issue bounces between Agent C and Agent D **more than 2 times** (`status:changes-requested` count >= 2), Agent D MUST add label `needs:manager-arbitration` and ping **Agent A**.
+- Any change to `schemas/*.schema.json` or core `SimGraph` dataclass fields requires explicit sign-off from **Agent A** before merge.

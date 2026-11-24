@@ -1,0 +1,49 @@
+name: Bug / Test Failure Report (Agent B)
+description: Structured failure or coverage gap report filed by Agent B (QA Runner)
+title: "[Bug] "
+labels: ["type:bug", "status:ready-for-dev", "role:qa"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component Area
+      options:
+        - area:ir
+        - area:fx-frontend
+        - area:passes
+        - area:topology
+        - area:cost-model
+        - area:exporters
+        - area:gui
+        - area:qa
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Failure Summary
+      description: Concise description of the failing invariant, numerical drift, or crash.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact Reproduction Command
+      description: Command Agent C and Agent D can run directly to reproduce the failure.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Output
+      description: Include concrete values, error logs, or minimal config snippet.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria (for Agent D Verification)
+      description: Clear pass/fail criteria required before Agent D opens the linked PR.
+    validations:
+      required: true

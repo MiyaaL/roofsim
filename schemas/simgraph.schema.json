@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roofsim.dev/schemas/simgraph.v0.1.schema.json",
+  "title": "RoofSim Canonical SimGraph IR",
+  "type": "object",
+  "required": ["schema_version", "graph_id", "source_frontend", "layer_groups", "nodes", "edges"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "0.1" },
+    "graph_id": { "type": "string", "minLength": 1 },
+    "model_name": { "type": "string" },
+    "source_frontend": {
+      "type": "string",
+      "enum": ["torch_fx_fake", "vllm_runtime_hook", "sglang_runtime_hook", "declarative_spec", "gui_edited"]
+    },
+    "symbolic_dims": {
+      "type": "object",
+      "additionalProperties": { "type": ["integer", "string"] }
+    },
+    "layer_groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["group_id", "repeat", "stage"],
+        "properties": {
+          "group_id": { "type": "string" },
+          "display_name": { "type": "string" },
+          "repeat": { "type": "integer", "minimum": 1 },
+          "stage": { "type": "string", "enum": ["vision", "encoder", "decoder", "draft", "head", "custom"] },
+          "active_in_phases": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["prefill", "decode"] }
+          },
+          "ui_layout": {
+            "type": "object",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "collapsed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["node_id", "op_type", "inputs", "outputs"],
+        "properties": {
+          "node_id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string" },
+          "layer_group_id": { "type": ["string", "null"] },
+          "op_type": {
+            "type": "string",
+            "enum": [
+              "gemm",
+              "grouped_gemm",
+              "attention",
+              "sparse_indexer",
+              "moe_router",
+              "moe_fused",
+              "norm",
+              "activation",
+              "elementwise",
+              "embedding",
+              "lm_head",
+              "collective",
+              "kv_transfer",
+              "memory_prefetch",
+              "fused_supernode",
+              "custom"
+            ]
+          },
+          "inputs": { "type": "array", "items": { "$ref": "#/$defs/tensor_meta" } },
+          "weights": { "type": "array", "items": { "$ref": "#/$defs/tensor_meta" } },
+          "outputs": { "type": "array", "items": { "$ref": "#/$defs/tensor_meta" } },
+          "compute_dtype": {
+            "type": "string",
+            "enum": ["fp4", "fp8", "bf16", "fp16", "fp32", "int8", "none"]
+          },
+          "attributes": { "type": "object" },
+          "execution": {
+            "type": "object",
+            "properties": {
+              "stream_id": { "type": "string" },
+              "fusion_group_id": { "type": ["string", "null"] },
+              "sharding": { "type": "object" },
+              "comm_sm_fraction": { "type": "number", "minimum": 0.0, "maximum": 0.95 }
+            }
+          },
+          "ui_layout": {
+            "type": "object",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["src", "dst"],
+        "properties": {
+          "src": { "type": "string" },
+          "dst": { "type": "string" },
+          "edge_kind": { "type": "string", "enum": ["tensor", "control", "kv_share"] },
+          "tensor_name": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "tensor_meta": {
+      "type": "object",
+      "required": ["name", "shape", "dtype"],
+      "properties": {
+        "name": { "type": "string" },
+        "shape": {
+          "type": "array",
+          "items": { "type": ["integer", "string"] }
+        },
+        "dtype": { "type": "string" },
+        "quant_recipe": { "type": ["string", "null"] },
+        "bytes_per_elem": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    }
+  }
+}

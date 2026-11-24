@@ -1,0 +1,33 @@
+[
+  { "name": "status:todo", "color": "D4C5F9", "description": "Planned by Agent A, not yet ready for pickup" },
+  { "name": "status:ready-for-dev", "color": "0E8A16", "description": "Ready for Agent C to claim and implement" },
+  { "name": "status:in-progress", "color": "FBCA04", "description": "Claimed and actively worked on by Agent C" },
+  { "name": "status:ready-for-review", "color": "1D76DB", "description": "Branch pushed by Agent C, awaiting Agent D verification" },
+  { "name": "status:changes-requested", "color": "D93F0B", "description": "Returned by Agent D to Agent C with defect checklist" },
+  { "name": "status:verified", "color": "006B75", "description": "Independently verified by Agent D; linked PR submitted" },
+  { "name": "needs:manager-arbitration", "color": "B60205", "description": "Escalated to Agent A (e.g. >2 review loops or schema dispute)" },
+
+  { "name": "type:bug", "color": "D73A4A", "description": "Defect or test failure reported by Agent B" },
+  { "name": "type:test-gap", "color": "E99695", "description": "Missing structural/framework test coverage identified by Agent B" },
+  { "name": "type:feature", "color": "A2EEEF", "description": "New feature or milestone task planned by Agent A" },
+  { "name": "type:architecture", "color": "5319E7", "description": "Architecture or JSON Schema contract change (requires Agent A sign-off)" },
+
+  { "name": "priority:p0", "color": "B60205", "description": "Blocker / critical milestone path" },
+  { "name": "priority:p1", "color": "D93F0B", "description": "High priority" },
+  { "name": "priority:p2", "color": "FBCA04", "description": "Normal priority" },
+
+  { "name": "area:ir", "color": "C5DEF5", "description": "Canonical SimGraph IR and JSON schemas" },
+  { "name": "area:fx-frontend", "color": "C5DEF5", "description": "torch.fx / FakeTensor / vLLM & SGLang runtime hook adapters" },
+  { "name": "area:passes", "color": "C5DEF5", "description": "Fusion, graph_patch, and parallelism sharding passes" },
+  { "name": "area:topology", "color": "C5DEF5", "description": "Hierarchical hardware, network fabric, and P/D topology" },
+  { "name": "area:cost-model", "color": "C5DEF5", "description": "Dual-mode Roofline cost equations and DAG scheduler" },
+  { "name": "area:exporters", "color": "C5DEF5", "description": "Perfetto, Excel, HTML, CSV, and CLI outputs" },
+  { "name": "area:gui", "color": "BFD4F2", "description": "FastAPI backend and React Flow dual-canvas GUI" },
+  { "name": "area:qa", "color": "BFDADC", "description": "Test harness, structural model matrix, and CI" },
+  { "name": "area:des", "color": "D4C5F9", "description": "Phase 2 request-level Discrete-Event Simulation" },
+
+  { "name": "role:manager", "color": "0052CC", "description": "Owned by Agent A (Orchestrator)" },
+  { "name": "role:qa", "color": "5319E7", "description": "Owned by Agent B (QA / Test Runner)" },
+  { "name": "role:dev", "color": "0E8A16", "description": "Owned by Agent C (Implementer)" },
+  { "name": "role:verifier", "color": "006B75", "description": "Owned by Agent D (Verifier & PR Gatekeeper)" }
+]
