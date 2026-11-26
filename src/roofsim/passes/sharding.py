@@ -422,6 +422,8 @@ def _splice(
     degrees: Mapping[str, int],
     pass_name: str,
     extra: Mapping[str, Any] | None = None,
+    *,
+    only_edge_dst: bool = False,
 ) -> bool:
     nodes = node_map(graph)
     src, dst = nodes[edge.src], nodes[edge.dst]
@@ -433,8 +435,10 @@ def _splice(
         for e in graph.edges
         if e.src == edge.src and e.tensor_name == edge.tensor_name and e.edge_kind == edge.edge_kind
     ]
-    if kind in ("all_reduce", "all_gather"):
-        reroute = [edge]  # only the branch / consumer that needs the collective
+    if kind in ("all_reduce", "all_gather") or only_edge_dst:
+        # only the branch / consumer that needs the collective; unrelated
+        # consumers of the same tensor keep their original path.
+        reroute = [e for e in reroute if e.dst == edge.dst] if only_edge_dst else [edge]
     new = _new_collective(
         graph,
         f"{edge.src}__{suffix}",
@@ -528,7 +532,7 @@ def _insert_ep(graph: SimGraph, degrees: Mapping[str, int], pass_name: str) -> N
             if candidates:
                 _splice(
                     graph, candidates[0], "all_to_all", "ep", "ep_dispatch", node.layer_group_id,
-                    degrees, pass_name, {"phase": "dispatch"},
+                    degrees, pass_name, {"phase": "dispatch"}, only_edge_dst=True,
                 )
         nodes = node_map(graph)
         out_edges = _data_out_edges(graph, node.node_id)
@@ -565,6 +569,8 @@ def _insert_pp(graph: SimGraph, degrees: Mapping[str, int], pass_name: str) -> N
             continue
         if dst.op_type is OpType.KV_TRANSFER:
             continue
+        if not (_phase_side(graph, src) & _phase_side(graph, dst)):
+            continue  # prefill -> decode hand-off is a kv_transfer, not a PP stage boundary
         boundary = (src.layer_group_id, dst.layer_group_id)
         if boundary in done:
             continue
@@ -627,9 +633,129 @@ def _ensure_kv_transfer(graph: SimGraph, deployment: Mapping[str, Any], pass_nam
         },
         execution={"sharding": {"inserted_by": pass_name}},
     )
-    graph.nodes.append(node)
+    _wire_kv_transfer(graph, node, sources)
+
+
+def _decode_only(graph: SimGraph, node: SimNode) -> bool:
+    return "prefill" not in _phase_side(graph, node)
+
+
+def _kv_payload_edges(graph: SimGraph, sources: list[SimNode]) -> list[SimEdge]:
+    """Data edges carrying a tensor from a prefill-side attention to the decode side."""
+    nodes = node_map(graph)
+    src_ids = {n.node_id for n in sources}
+    return [
+        e
+        for e in graph.edges
+        if e.src in src_ids
+        and e.edge_kind in DATA_EDGE_KINDS
+        and e.tensor_name is not None
+        and _decode_only(graph, nodes[e.dst])
+        and _payload(nodes[e.src], nodes[e.dst], e.tensor_name) is not None
+    ]
+
+
+def _undelivered_inputs(graph: SimGraph, node: SimNode) -> list[TensorMeta]:
+    delivered = {e.tensor_name for e in graph.edges if e.dst == node.node_id}
+    return [t for t in node.inputs if t.name not in delivered]
+
+
+def _wire_kv_transfer(graph: SimGraph, node: SimNode, sources: list[SimNode]) -> None:
+    """Interpose ``node`` on every prefill-attention -> decode-side KV dependency.
+
+    1. Existing data edges from a prefill-side attention to a decode-only consumer
+       are rerouted through the transfer: the source tensor becomes a transfer
+       input, a ``<name>__kv_transfer`` output (same shape/dtype) replaces the
+       consumer's input.
+    2. Otherwise (prefill and decode halves disconnected) decode-only attention
+       nodes are linked through the transfer; an undelivered decode-attention
+       input whose tensor name also appears on a prefill attention is treated as
+       the KV payload, else the dependency is a pure control edge.
+    """
+    nodes = node_map(graph)
+    payload_edges = _kv_payload_edges(graph, sources)
+    renamed: dict[str, TensorMeta] = {}
+
+    def _out_tensor(t: TensorMeta) -> TensorMeta:
+        if t.name not in renamed:
+            node.inputs.append(copy.deepcopy(t))
+            renamed[t.name] = TensorMeta(
+                name=f"{t.name}__kv_transfer",
+                shape=list(t.shape),
+                dtype=t.dtype,
+                quant_recipe=t.quant_recipe,
+                bytes_per_elem=t.bytes_per_elem,
+            )
+            node.outputs.append(renamed[t.name])
+        return renamed[t.name]
+
+    new_edges: list[SimEdge] = []
+    seen: set[tuple[str, str, str, str | None]] = set()
+
+    def _add(edge: SimEdge) -> None:
+        key = (edge.src, edge.dst, edge.edge_kind, edge.tensor_name)
+        if key not in seen:
+            seen.add(key)
+            new_edges.append(edge)
+
+    if payload_edges:
+        reroute = {id(e) for e in payload_edges}
+        kept = [e for e in graph.edges if id(e) not in reroute]
+        for e in payload_edges:
+            src, dst = nodes[e.src], nodes[e.dst]
+            payload = _payload(src, dst, e.tensor_name)
+            assert payload is not None and e.tensor_name is not None
+            out = _out_tensor(payload)
+            _add(SimEdge(e.src, node.node_id, e.edge_kind, e.tensor_name))
+            _add(SimEdge(node.node_id, e.dst, e.edge_kind, out.name))
+            dst.inputs = [
+                TensorMeta(
+                    name=out.name,
+                    shape=list(t.shape),
+                    dtype=t.dtype,
+                    quant_recipe=t.quant_recipe,
+                    bytes_per_elem=t.bytes_per_elem,
+                )
+                if t.name == e.tensor_name
+                else t
+                for t in dst.inputs
+            ]
+        graph.edges = kept + new_edges
+        graph.nodes.append(node)
+        return
+
+    src_tensors = {t.name: (s, t) for s in sources for t in list(s.outputs) + list(s.inputs)}
+    sinks = [
+        n
+        for n in graph.nodes
+        if _has_ops(n, frozenset({"attention"})) and _decode_only(graph, n)
+    ]
+    for sink in sinks:
+        matched = [t for t in _undelivered_inputs(graph, sink) if t.name in src_tensors]
+        for t in matched:
+            src, src_t = src_tensors[t.name]
+            out = _out_tensor(src_t)
+            _add(SimEdge(src.node_id, node.node_id, "tensor", t.name))
+            _add(SimEdge(node.node_id, sink.node_id, "tensor", out.name))
+            sink.inputs = [
+                TensorMeta(
+                    name=out.name,
+                    shape=list(x.shape),
+                    dtype=x.dtype,
+                    quant_recipe=x.quant_recipe,
+                    bytes_per_elem=x.bytes_per_elem,
+                )
+                if x.name == t.name
+                else x
+                for x in sink.inputs
+            ]
+        if not matched:
+            _add(SimEdge(node.node_id, sink.node_id, "control"))
     for src in sources:
-        graph.edges.append(SimEdge(src=src.node_id, dst=node.node_id, edge_kind="control"))
+        if not any(e.src == src.node_id for e in new_edges):
+            _add(SimEdge(src.node_id, node.node_id, "control"))
+    graph.nodes.append(node)
+    graph.edges.extend(new_edges)
 
 
 # --------------------------------------------------------------------------- #

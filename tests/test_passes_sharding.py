@@ -52,6 +52,40 @@ def _ctx(dep: dict, role: str = "worker", **extra) -> dict:
     return ctx
 
 
+def _has_expert_op(graph: SimGraph, node_id: str) -> bool:
+    from roofsim.passes._graph import member_op_types
+
+    node = next(n for n in graph.nodes if n.node_id == node_id)
+    ops = {node.op_type.value, *member_op_types(node)}
+    return bool(ops & {"grouped_gemm", "moe_fused"})
+
+
+def _ep_collective_ids(graph: SimGraph) -> list[str]:
+    return [
+        n.node_id
+        for n in graph.nodes
+        if n.op_type is OpType.COLLECTIVE and n.attributes.get("collective_kind") == "all_to_all"
+    ]
+
+
+def _strip_nodes(graph: SimGraph, node_ids: list[str]) -> SimGraph:
+    """Remove single-input pass-through nodes, reconnecting producer -> consumers."""
+    g = SimGraph.from_dict(graph.to_dict())
+    for nid in node_ids:
+        node = next(n for n in g.nodes if n.node_id == nid)
+        src = next(e for e in g.edges if e.dst == nid)
+        in_name, out_name = node.inputs[0].name, node.outputs[0].name
+        for e in [e for e in g.edges if e.src == nid]:
+            e.src, e.tensor_name = src.src, src.tensor_name
+            dst = next(n for n in g.nodes if n.node_id == e.dst)
+            for t in dst.inputs:
+                if t.name == out_name:
+                    t.name = in_name
+        g.edges = [e for e in g.edges if e is not src]
+        g.nodes = [n for n in g.nodes if n.node_id != nid]
+    return g
+
+
 def _assert_annotated(tc: unittest.TestCase, graph: SimGraph, role: str) -> None:
     for node in graph.nodes:
         sh = node.execution.get("sharding")
@@ -197,6 +231,88 @@ class CollectiveInsertionTests(unittest.TestCase):
         out2 = lower_graph(moe, single_role_deployment(ep=8), "worker")
         self.assertEqual(len(collectives(out2, "all_to_all")), 2)
         self.assertEqual(inserted(out2), [])
+
+    def test_ep_dispatch_reroutes_only_expert_compute(self) -> None:
+        for name in MOE_FIXTURES:
+            for preset in ("deepep_unfused", "sglang_megamoe"):
+                with self.subTest(fixture=name, preset=preset):
+                    g = _strip_nodes(fixture_graphs()[name], _ep_collective_ids(fixture_graphs()[name]))
+                    self.assertEqual(g.validate(), [])
+                    base = lower_graph(g, with_preset(single_role_deployment(), preset), "worker")
+                    plain = {
+                        (e.src, e.dst, e.tensor_name)
+                        for e in base.edges
+                        if not _has_expert_op(base, e.dst) and not _has_expert_op(base, e.src)
+                    }
+                    out = lower_graph(g, with_preset(single_role_deployment(ep=8), preset), "worker")
+                    self.assertEqual(out.validate(), [])
+                    nodes = {n.node_id: n for n in out.nodes}
+                    dispatch = [
+                        n for n in collectives(out, "all_to_all")
+                        if n.attributes.get("phase") == "dispatch"
+                    ]
+                    self.assertEqual(len(dispatch), 1)
+                    targets = [e.dst for e in out.edges if e.src == dispatch[0].node_id]
+                    self.assertTrue(targets)
+                    for dst in targets:
+                        self.assertTrue(_has_expert_op(out, dst), dst)
+                    # every edge not touching expert compute is untouched by EP insertion
+                    out_edges = {(e.src, e.dst, e.tensor_name) for e in out.edges}
+                    self.assertLessEqual(plain, out_edges)
+                    shared = [
+                        n for n in out.nodes
+                        if n.op_type is OpType.GEMM and n.attributes.get("n_shared_experts")
+                    ]
+                    for n in shared:
+                        in_edges = [e for e in out.edges if e.dst == n.node_id]
+                        for e in in_edges:
+                            self.assertFalse(nodes[e.src].op_type is OpType.COLLECTIVE, e)
+                        self.assertTrue(all("__ep_dispatch" not in t.name for t in n.inputs))
+                        orig = next(x for x in base.nodes if x.node_id == n.node_id)
+                        self.assertEqual([t.name for t in n.inputs], [t.name for t in orig.inputs])
+
+    def test_pd_inserted_kv_transfer_wires_prefill_to_decode(self) -> None:
+        base = fixture_graphs()["mini_pd"]
+        g = _strip_nodes(base, ["pd_kv_transfer"])
+        d_attn = next(n for n in g.nodes if n.node_id == "d_attn")
+        # _strip_nodes reconnected p_attn -> d_attn carrying p_kv_cache
+        self.assertIn(("p_attn", "d_attn", "p_kv_cache"), {(e.src, e.dst, e.tensor_name) for e in g.edges})
+        self.assertIn("p_kv_cache", [t.name for t in d_attn.inputs])
+        self.assertEqual(g.validate(), [])
+        # disconnected variant: decode attention reads a KV tensor with no producer edge
+        g2 = SimGraph.from_dict(g.to_dict())
+        g2.edges = [e for e in g2.edges if not (e.src == "p_attn" and e.dst == "d_attn")]
+        self.assertEqual(g2.validate(), [])
+        for variant in (g, g2):
+            for role in ("prefill", "decode"):
+                with self.subTest(role=role, connected=variant is g):
+                    out = lower_graph(variant, deployments()["P-D"], role)
+                    self.assertEqual(out.validate(), [])
+                    self.assertEqual(roundtrip(out).to_dict(), out.to_dict())
+                    kv = [n for n in out.nodes if n.op_type is OpType.KV_TRANSFER]
+                    self.assertEqual(len(kv), 1)
+                    kv = kv[0]
+                    self.assertIn("inserted_by", kv.execution["sharding"])
+                    self.assertEqual(kv.attributes["src_role"], "prefill")
+                    self.assertEqual(kv.attributes["dst_role"], "decode")
+                    self.assertEqual([t.name for t in kv.inputs], ["p_kv_cache"])
+                    self.assertEqual(len(kv.outputs), 1)
+                    p_kv = next(
+                        t for t in next(n for n in out.nodes if n.node_id == "p_attn").inputs
+                        if t.name == "p_kv_cache"
+                    )
+                    self.assertEqual(kv.inputs[0].shape, p_kv.shape)
+                    self.assertEqual(kv.outputs[0].shape, p_kv.shape)
+                    edges = {(e.src, e.dst, e.edge_kind, e.tensor_name) for e in out.edges}
+                    self.assertIn(("p_attn", kv.node_id, "tensor", "p_kv_cache"), edges)
+                    self.assertIn((kv.node_id, "d_attn", "tensor", kv.outputs[0].name), edges)
+                    self.assertFalse(any(e.src == "p_attn" and e.dst == "d_attn" for e in out.edges))
+                    d = next(n for n in out.nodes if n.node_id == "d_attn")
+                    self.assertIn(kv.outputs[0].name, [t.name for t in d.inputs])
+                    self.assertNotIn("p_kv_cache", [t.name for t in d.inputs])
+                    # idempotent: re-lowering does not add a second transfer
+                    again = lower_graph(out, deployments()["P-D"], role)
+                    self.assertEqual(again.to_dict(), out.to_dict())
 
     def test_pp_inserts_one_p2p_per_boundary(self) -> None:
         dense = fixture_graphs()[DENSE_FIXTURE]
