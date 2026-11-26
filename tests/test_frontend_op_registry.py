@@ -378,7 +378,7 @@ class TorchFreeImportTest(unittest.TestCase):
             "import sys\n"
             "import roofsim, roofsim.frontends, roofsim.frontends.op_registry\n"
             "import roofsim.frontends.fx_capture, roofsim.frontends.runtime_hook\n"
-            "assert 'torch' not in sys.modules, 'torch was imported'\n"
+            "assert sys.modules.get('torch') is None, 'torch was imported'\n"
             "print('ok')\n"
         )
         env = dict(os.environ)
