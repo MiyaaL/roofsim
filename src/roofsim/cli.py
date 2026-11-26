@@ -1,11 +1,12 @@
 """RoofSim CLI entry point.
 
-Commands: ``info``, ``validate``, ``simulate``, ``sweep``.
+Commands: ``info``, ``validate``, ``simulate``, ``sweep``, ``serve``.
 
 ``simulate`` / ``sweep`` exit codes: ``0`` ok, ``1`` simulation / validation
 error (invalid documents, ``simulate_step`` failure, or *every* sweep point
 failed), ``2`` usage error (missing file, unknown scenario / role, unbound
-symbol, bad ``--param`` / ``--bind`` / ``--format``).  Metric formulas are
+symbol, bad ``--param`` / ``--bind`` / ``--format``).  ``serve`` exits ``2`` when
+the optional ``server`` extra (FastAPI / uvicorn) is not installed.  Metric formulas are
 documented in :mod:`roofsim.engine.sweep`.
 """
 
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from roofsim import __version__
+from roofsim.api.documents import detect_document
 from roofsim.hardware.topology import ClusterTopology
 from roofsim.ir.simgraph import SimGraph
 
@@ -27,28 +29,8 @@ def _detect_and_validate(path: Path) -> tuple[str, list[str]]:
     return _detect_from_data(data)
 
 
-def _detect_from_data(data: dict[str, Any]) -> tuple[str, list[str]]:
-    if "cluster_id" in data and "chip_profiles" in data:
-        topo = ClusterTopology.from_dict(data)
-        return "cluster_hardware", topo.validate()
-    if "graph_id" in data and "nodes" in data and "edges" in data:
-        graph = SimGraph.from_dict(data)
-        return "simgraph", graph.validate()
-    if "deployment_id" in data and "roles" in data:
-        errs: list[str] = []
-        if data.get("schema_version") != "0.1":
-            errs.append(f"Unsupported schema_version: {data.get('schema_version')}")
-        if not data.get("roles"):
-            errs.append("deployment.roles must not be empty")
-        return "deployment", errs
-    if "workload_id" in data and "scenarios" in data:
-        errs = []
-        if data.get("schema_version") != "0.1":
-            errs.append(f"Unsupported schema_version: {data.get('schema_version')}")
-        if not data.get("scenarios"):
-            errs.append("workload.scenarios must not be empty")
-        return "workload", errs
-    return "unknown", ["Unrecognized RoofSim JSON document structure"]
+#: Shared with the HTTP API (:mod:`roofsim.api.documents`) so both detect identically.
+_detect_from_data = detect_document
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -190,32 +172,28 @@ def _run_guarded(fn: Any, args: argparse.Namespace) -> int:
 
 
 def _simulate(args: argparse.Namespace) -> int:
-    from roofsim.engine.sweep import select_scenarios, simulate_scenario
+    from roofsim.api.service import simulate_records
 
     formats = _parse_formats(args.format)
     binds = _parse_binds(args.bind)
     graph, topo, dep, wl = _load_inputs(args)
-    records = [
-        simulate_scenario(
-            graph, topo, dep, sc, role=args.role, mode=args.mode, binds=binds, pricing=wl.get("pricing")
-        )
-        for sc in select_scenarios(wl, args.scenario)
-    ]
+    records = simulate_records(
+        graph, topo, dep, wl, scenario=args.scenario, role=args.role, mode=args.mode, binds=binds
+    )
     _emit(records, formats, args.out)
     return EXIT_OK
 
 
 def _sweep(args: argparse.Namespace) -> int:
-    from roofsim.engine.sweep import STATUS_OK, build_sweep_params, run_sweep, select_scenarios
+    from roofsim.api.service import sweep_records
+    from roofsim.engine.sweep import STATUS_OK
 
     formats = _parse_formats(args.format)
     binds = _parse_binds(args.bind)
     graph, topo, dep, wl = _load_inputs(args)
-    params = build_sweep_params(args.param or [], graph, dep)
-    scenarios = select_scenarios(wl, args.scenario)
-    records = run_sweep(
-        graph, topo, dep, scenarios, params, role=args.role, mode=args.mode, binds=binds,
-        pricing=wl.get("pricing"),
+    records = sweep_records(
+        graph, topo, dep, wl, args.param or [], scenario=args.scenario, role=args.role,
+        mode=args.mode, binds=binds,
     )
     _emit(records, formats, args.out)
     n_ok = sum(r.status == STATUS_OK for r in records)
@@ -229,6 +207,27 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
 
 def _cmd_sweep(args: argparse.Namespace) -> int:
     return _run_guarded(_sweep, args)
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from roofsim.api import SERVER_EXTRA_HINT, server_available
+
+    # Pure argument validation first: needs no server dependencies.
+    static = Path(args.static) if args.static else None
+    if static is not None and not static.is_dir():
+        print(f"error: --static directory not found: {static}", file=sys.stderr)
+        return EXIT_USAGE
+    if not server_available(require_uvicorn=True):
+        print(f"error: roofsim serve needs the optional server extra: {SERVER_EXTRA_HINT}", file=sys.stderr)
+        return EXIT_USAGE
+    import uvicorn
+
+    from roofsim.api import DEV_CORS_ORIGINS, create_app
+
+    app = create_app(static_dir=static, cors_origins=list(DEV_CORS_ORIGINS) if args.dev else None)
+    print(f"[serve] RoofSim API on http://{args.host}:{args.port}/api/docs", file=sys.stderr)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return EXIT_OK
 
 
 def _add_sim_args(p: argparse.ArgumentParser) -> None:
@@ -270,6 +269,15 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Sweep axis: batch_size_per_gpu|context_len|new_input_len, "
                            "roles.<role>.<field>, fusions.<field>, or a graph symbol (repeatable)")
     p_sw.set_defaults(func=_cmd_sweep)
+
+    p_srv = sub.add_parser("serve", help="Serve the headless HTTP API (needs roofsim[server])")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: loopback only)")
+    p_srv.add_argument("--port", type=int, default=8000, help="Port (default: 8000)")
+    p_srv.add_argument("--static", default=None, metavar="DIR",
+                       help="Static GUI bundle to mount at / (default: web/dist if present)")
+    p_srv.add_argument("--dev", action="store_true",
+                       help="Allow CORS from the Vite dev server (http://localhost:5173)")
+    p_srv.set_defaults(func=_cmd_serve)
 
     return parser
 
