@@ -30,6 +30,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "agents" / "agents.default.json"
 LOCAL_CONFIG_PATH = REPO_ROOT / "configs" / "agents" / "agents.local.json"
+#: Env var that redirects the gitignored local config (used by hermetic tests / CI).
+LOCAL_CONFIG_ENV = "ROOFSIM_AGENTS_LOCAL_CONFIG"
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SECRET_KEY_HINTS = ("token", "key", "secret", "password", "auth")
 DEFAULT_LOG_DIR = "/tmp/roofsim-agent-logs"
@@ -298,10 +300,26 @@ def redact_dict(obj: Any, key_name: str = "") -> Any:
     return obj
 
 
+def resolve_local_config_path(explicit: str | Path | None = None) -> Path:
+    """Return the local-override config path.
+
+    Priority: explicit argument (``--local-config``) > ``$ROOFSIM_AGENTS_LOCAL_CONFIG``
+    > ``configs/agents/agents.local.json``. A non-existent path simply means
+    "no local overrides" (pinned team defaults only).
+    """
+    if explicit:
+        return Path(explicit).expanduser()
+    env_val = os.environ.get(LOCAL_CONFIG_ENV, "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    return LOCAL_CONFIG_PATH
+
+
 def load_effective_config(
     default_path: Path = DEFAULT_CONFIG_PATH,
-    local_path: Path = LOCAL_CONFIG_PATH,
+    local_path: Path | None = None,
 ) -> dict[str, Any]:
+    local_path = resolve_local_config_path(local_path)
     cfg = json.loads(default_path.read_text(encoding="utf-8"))
     cfg.setdefault("secrets", {})
     cfg.setdefault("github", {})
@@ -441,7 +459,7 @@ def build_agent_launch_spec(
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
-    cfg = load_effective_config()
+    cfg = load_effective_config(local_path=getattr(args, "local_config", None))
     if args.json:
         print(json.dumps(redact_dict(cfg), indent=2, ensure_ascii=False))
         return 0
@@ -462,8 +480,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_doctor(_args: argparse.Namespace) -> int:
-    cfg = load_effective_config()
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = load_effective_config(local_path=getattr(args, "local_config", None))
     ok = True
     claude_bin = str(cfg["runtime"].get("claude_bin", "claude"))
     claude_found = Path(claude_bin).exists() or shutil.which(claude_bin) is not None
@@ -533,7 +551,7 @@ def _write_transcript(
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    cfg = load_effective_config()
+    cfg = load_effective_config(local_path=getattr(args, "local_config", None))
 
     task = args.task
     if getattr(args, "issue", None):
@@ -617,6 +635,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="RoofSim Multi-Agent Config & Claude Code Launcher")
+    p.add_argument(
+        "--local-config",
+        default=None,
+        help=(
+            "Path to the private local-override config "
+            f"(default: ${LOCAL_CONFIG_ENV} or configs/agents/agents.local.json)"
+        ),
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_show = sub.add_parser("show", help="Display effective merged agent configuration (secrets redacted)")

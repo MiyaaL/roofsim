@@ -19,6 +19,12 @@ from roofsim.frontends.spec_builder import SpecGraphBuilder  # noqa: E402
 from roofsim.hardware.topology import ClusterTopology  # noqa: E402
 from roofsim.ir.simgraph import LayerGroup, OpType, SimEdge, SimGraph, SimNode, TensorMeta  # noqa: E402
 
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+import _hermetic  # noqa: E402
+
 
 class TestRepoBootstrap(unittest.TestCase):
     def test_all_schemas_and_labels_are_valid_json(self) -> None:
@@ -99,6 +105,7 @@ class TestRepoBootstrap(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            env=_hermetic.hermetic_env(),
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertIn("[DRY-RUN]", r1.stdout)
@@ -108,6 +115,7 @@ class TestRepoBootstrap(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            env=_hermetic.hermetic_env(),
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("[M1-01]", r2.stdout)
