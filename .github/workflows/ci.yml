@@ -39,3 +39,37 @@ jobs:
             --hardware configs/hardware/cluster_b300_single_node.json \
             --deployment configs/deployments/pd_dep4_megamoe.json \
             --workload configs/workloads/sweep_prefill_decode.json
+
+  web:
+    name: Studio Web GUI (lint, typecheck, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Offline bundle check (no external URLs besides XML namespaces)
+        run: |
+          if grep -rhoE "https?://[^\"' )\`]+" dist | grep -vE '^http://www\.w3\.org/|^https?://(localhost|127\.0\.0\.1)'; then
+            echo "external URL found in web/dist" >&2; exit 1
+          fi
+          du -sh dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Serve the built bundle through the API (integration smoke)
+        working-directory: .
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pytest -v tests/test_web_static_smoke.py tests/test_web_api_fixtures.py

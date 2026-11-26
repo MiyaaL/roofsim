@@ -46,6 +46,17 @@ python -m venv .venv
 pip install -e ".[fx,server,dev]"
 ```
 
+## RoofSim Studio (web GUI)
+
+A dual-canvas React Studio in [`web/`](web/README.md) talks only to the headless API ([docs/API.md](docs/API.md)):
+
+```bash
+pip install -e ".[server]"
+cd web && npm ci && npm run build && cd ..
+roofsim serve                 # http://127.0.0.1:8000/ serves web/dist, API under /api/v1
+# dev: `roofsim serve --dev` + `cd web && npm run dev` (http://localhost:5173, proxies /api)
+```
+
 ## Multi-Agent GitHub Development
 
 This repository follows a 4-Agent workflow (**Agent A**: Manager, **Agent B**: QA/Issue Reporter, **Agent C**: Issue Claim & Fixer, **Agent D**: Verifier & Linked PR Submitter). See:

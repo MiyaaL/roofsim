@@ -1,0 +1,119 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/hardware/routes"
+ },
+ "status": 200,
+ "body": {
+  "cluster_id": "b300-single-node-8gpu",
+  "roles": {
+   "prefill": {
+    "bindings": [
+     "node-0:0-3"
+    ],
+    "n_ranks": 4,
+    "placements": [
+     {
+      "global_rank": 0,
+      "node_id": "node-0",
+      "local_gpu_id": 0,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     },
+     {
+      "global_rank": 1,
+      "node_id": "node-0",
+      "local_gpu_id": 1,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     },
+     {
+      "global_rank": 2,
+      "node_id": "node-0",
+      "local_gpu_id": 2,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     },
+     {
+      "global_rank": 3,
+      "node_id": "node-0",
+      "local_gpu_id": 3,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     }
+    ],
+    "collective_route": {
+     "is_intra_node": true,
+     "fabric_type": "nvlink5",
+     "effective_bw_gbps": 900.0,
+     "latency_us": 1.5,
+     "hops": 1,
+     "topology_kind": "nvswitch_full",
+     "oversubscription": 1.0
+    },
+    "hourly_cost_cny": 194.44444444444446
+   },
+   "decode": {
+    "bindings": [
+     "node-0:4-7"
+    ],
+    "n_ranks": 4,
+    "placements": [
+     {
+      "global_rank": 0,
+      "node_id": "node-0",
+      "local_gpu_id": 4,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     },
+     {
+      "global_rank": 1,
+      "node_id": "node-0",
+      "local_gpu_id": 5,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     },
+     {
+      "global_rank": 2,
+      "node_id": "node-0",
+      "local_gpu_id": 6,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     },
+     {
+      "global_rank": 3,
+      "node_id": "node-0",
+      "local_gpu_id": 7,
+      "chip_name": "B300",
+      "node_profile_name": "hgx-b300-8gpu"
+     }
+    ],
+    "collective_route": {
+     "is_intra_node": true,
+     "fabric_type": "nvlink5",
+     "effective_bw_gbps": 900.0,
+     "latency_us": 1.5,
+     "hops": 1,
+     "topology_kind": "nvswitch_full",
+     "oversubscription": 1.0
+    },
+    "hourly_cost_cny": 194.44444444444446
+   }
+  },
+  "p2d_routes": [
+   {
+    "src_role": "prefill",
+    "dst_role": "decode",
+    "route": {
+     "is_intra_node": true,
+     "fabric_type": "nvlink5",
+     "effective_bw_gbps": 900.0,
+     "latency_us": 1.5,
+     "hops": 1,
+     "topology_kind": "nvswitch_full",
+     "oversubscription": 1.0
+    }
+   }
+  ]
+ }
+}

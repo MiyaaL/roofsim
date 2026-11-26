@@ -1,0 +1,51 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/v1/samples"
+ },
+ "status": 200,
+ "body": {
+  "samples": {
+   "graphs": [
+    {
+     "name": "mini_dense_gqa",
+     "file": "mini_dense_gqa.simgraph.json"
+    },
+    {
+     "name": "mini_mla_sparse",
+     "file": "mini_mla_sparse.simgraph.json"
+    },
+    {
+     "name": "mini_sparse_moe",
+     "file": "mini_sparse_moe.simgraph.json"
+    }
+   ],
+   "hardware": [
+    {
+     "name": "cluster_b300_single_node",
+     "file": "cluster_b300_single_node.json"
+    },
+    {
+     "name": "cluster_hetero_pd_b300_h200",
+     "file": "cluster_hetero_pd_b300_h200.json"
+    },
+    {
+     "name": "cluster_multinode_roce",
+     "file": "cluster_multinode_roce.json"
+    }
+   ],
+   "deployments": [
+    {
+     "name": "pd_dep4_megamoe",
+     "file": "pd_dep4_megamoe.json"
+    }
+   ],
+   "workloads": [
+    {
+     "name": "sweep_prefill_decode",
+     "file": "sweep_prefill_decode.json"
+    }
+   ]
+  }
+ }
+}

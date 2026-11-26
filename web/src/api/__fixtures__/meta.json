@@ -1,0 +1,101 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/v1/meta"
+ },
+ "status": 200,
+ "body": {
+  "version": "0.1.0-alpha.0",
+  "fusion_presets": [
+   {
+    "name": "deepep_unfused",
+    "description": "Generic rules; MoE dispatch/combine collectives remain separate nodes."
+   },
+   {
+    "name": "none",
+    "description": "Identity: no fusion."
+   },
+   {
+    "name": "sglang_megamoe",
+    "description": "Generic rules plus router/dispatch/expert/combine comm-compute supernode."
+   },
+   {
+    "name": "vllm_default",
+    "description": "Generic QKV + gemm epilogue fusion."
+   }
+  ],
+  "fusion_kinds": [
+   "comm_compute",
+   "compute_hbm",
+   "prefetch"
+  ],
+  "op_types": [
+   "gemm",
+   "grouped_gemm",
+   "attention",
+   "sparse_indexer",
+   "moe_router",
+   "moe_fused",
+   "norm",
+   "activation",
+   "elementwise",
+   "embedding",
+   "lm_head",
+   "collective",
+   "kv_transfer",
+   "memory_prefetch",
+   "fused_supernode",
+   "custom"
+  ],
+  "collective_kinds": [
+   "all_gather",
+   "all_reduce",
+   "all_to_all",
+   "p2p",
+   "reduce_scatter"
+  ],
+  "parallel_axes": [
+   "tp",
+   "dp",
+   "ep",
+   "pp",
+   "cp"
+  ],
+  "dtypes": [
+   "bf16",
+   "fp16",
+   "fp32",
+   "fp4",
+   "fp4_e2m1_g16",
+   "fp8",
+   "fp8_e4m3",
+   "int32",
+   "int64",
+   "int8",
+   "mxfp4"
+  ],
+  "export_formats": [
+   "json",
+   "csv",
+   "perfetto",
+   "xlsx",
+   "html"
+  ],
+  "cost_modes": [
+   "roofline_ideal",
+   "calibrated"
+  ],
+  "sweep_scenario_fields": [
+   "batch_size_per_gpu",
+   "context_len",
+   "new_input_len"
+  ],
+  "max_sweep_points": 512,
+  "document_kinds": [
+   "simgraph",
+   "cluster_hardware",
+   "deployment",
+   "workload"
+  ]
+ }
+}
