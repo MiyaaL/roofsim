@@ -41,7 +41,7 @@ jobs:
             --workload configs/workloads/sweep_prefill_decode.json
 
   web:
-    name: Studio Web GUI (lint, typecheck, test, build)
+    name: Studio Web GUI (lint, typecheck, test, build, e2e)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -73,3 +73,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
           pytest -v tests/test_web_static_smoke.py tests/test_web_api_fixtures.py
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Real-browser layout tests (Playwright e2e against roofsim serve)
+        env:
+          ROOFSIM_PYTHON: python
+          ROOFSIM_E2E_SHOTS: e2e-shots
+        run: npm run e2e
+      - name: Upload e2e screenshots / traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-e2e-artifacts
+          path: |
+            web/test-results
+            web/playwright-report
+            web/e2e-shots
+          if-no-files-found: ignore

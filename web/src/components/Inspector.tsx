@@ -88,14 +88,14 @@ function Breakdown({ res, row }: { res: SimulateResult; row: SummaryRow }) {
                 </button>
                 {o.repeat > 1 ? <span className="repeat-badge">×{o.repeat}</span> : null}
               </td>
-              <td className={`bound-tag bound-${o.bound_type}`}>
+              <td className={`bound-tag bound-${o.bound_type} nowrap`}>
                 <span aria-hidden="true">{b.icon}</span> {b.label}
               </td>
               <td className="num">{fmtNum(o.t_total_ms)}</td>
               <td className="num">{fmtNum(o.t_compute_ms)}</td>
               <td className="num">{fmtNum(o.t_hbm_ms)}</td>
               <td className="num">{fmtNum(o.t_comm_ms)}</td>
-              <td>
+              <td className="bar-cell" data-testid="bar-cell">
                 <StackedBar op={o} max={max} />
               </td>
             </tr>
@@ -220,7 +220,7 @@ function RowsTable({ res, rowIndex }: { res: SimulateResult; rowIndex: number })
                 <>
                   <td>✓ ok</td>
                   <td className="num">{fmtNum(r.step_ms)}</td>
-                  <td>
+                  <td className="nowrap">
                     {boundMeta(r.dominant_bottleneck).icon} {boundMeta(r.dominant_bottleneck).label}
                   </td>
                   <td className="num">{fmtNum(r.tokens_per_s, 0)}</td>
@@ -234,6 +234,15 @@ function RowsTable({ res, rowIndex }: { res: SimulateResult; rowIndex: number })
   );
 }
 
+/** Inline SVG (font-independent: the ⤓ glyph is missing from many system fonts). */
+function DownloadIcon() {
+  return (
+    <svg className="btn-icon" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
+      <path d="M6 1v7M3 5l3 3 3-3M1.5 10.5h9" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function Exports() {
   const formats = useStudio((s) => s.meta?.export_formats ?? ['json', 'csv', 'perfetto', 'xlsx', 'html']);
   const exportResults = useStudio((s) => s.exportResults);
@@ -242,12 +251,12 @@ function Exports() {
     <div className="row" data-testid="exports">
       {formats.map((f) => (
         <button key={f} type="button" disabled={!has} onClick={() => void exportResults(f)}>
-          ⤓ {f}
+          <DownloadIcon /> {f}
         </button>
       ))}
       {formats.includes('csv') ? (
         <button type="button" disabled={!has} onClick={() => void exportResults('csv', 'summary')}>
-          ⤓ csv (summary)
+          <DownloadIcon /> csv (summary)
         </button>
       ) : null}
     </div>
@@ -281,7 +290,7 @@ export function Inspector() {
             <Summary row={row} />
             <HbmGauge peak={row.hbm_peak_gb} capacity={row.hbm_capacity_gb} oom={row.oom} />
           </Panel>
-          <Panel title="Per-op bound breakdown">
+          <Panel title="Per-op bound breakdown" className="span-wide" testId="panel-breakdown">
             <Breakdown res={res} row={row} />
           </Panel>
           <Panel title="Roofline">
