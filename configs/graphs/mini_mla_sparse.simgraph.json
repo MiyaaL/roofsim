@@ -1,0 +1,1584 @@
+{
+  "schema_version": "0.1",
+  "graph_id": "mini_mla_sparse",
+  "model_name": "Mini MLA+Sparse Hybrid",
+  "source_frontend": "declarative_spec",
+  "symbolic_dims": {
+    "M": "M",
+    "B": "B",
+    "S_ctx": "S_ctx",
+    "H": 2048,
+    "RANK": 512,
+    "V": 32000,
+    "TOP_K": 2048,
+    "N_ROUTED_EXPERTS": 8,
+    "ep_size": 8
+  },
+  "layer_groups": [
+    {
+      "group_id": "encoder_layer",
+      "repeat": 2,
+      "stage": "encoder",
+      "active_in_phases": [
+        "prefill"
+      ],
+      "display_name": "Hybrid MLA/SWA Encoder Block"
+    },
+    {
+      "group_id": "decoder_layer",
+      "repeat": 2,
+      "stage": "decoder",
+      "active_in_phases": [
+        "prefill",
+        "decode"
+      ],
+      "display_name": "MLA + Sparse MoE Decoder Block"
+    },
+    {
+      "group_id": "lm_head_group",
+      "repeat": 1,
+      "stage": "head",
+      "active_in_phases": [
+        "prefill",
+        "decode"
+      ],
+      "display_name": "LM Head"
+    }
+  ],
+  "nodes": [
+    {
+      "node_id": "embed",
+      "op_type": "embedding",
+      "inputs": [
+        {
+          "name": "input_ids",
+          "shape": [
+            "M"
+          ],
+          "dtype": "int32"
+        }
+      ],
+      "weights": [
+        {
+          "name": "embed_weight",
+          "shape": [
+            "V",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "hidden",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {},
+      "execution": {},
+      "name": "token_embedding"
+    },
+    {
+      "node_id": "enc_input_norm",
+      "op_type": "norm",
+      "inputs": [
+        {
+          "name": "hidden",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "norm_weight",
+          "shape": [
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "enc_normed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "norm_kind": "rmsnorm"
+      },
+      "execution": {},
+      "name": "rms_norm",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_wqkv_a",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "enc_normed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_qkv_a",
+          "shape": [
+            "H",
+            "RANK"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {
+        "low_rank_kv": true,
+        "kv_rank": 512
+      },
+      "execution": {},
+      "name": "low_rank_kv_down_proj",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_q_b",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "q_b",
+          "shape": [
+            "RANK",
+            "H"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "q_absorbed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {
+        "absorbed_q": true
+      },
+      "execution": {},
+      "name": "absorbed_q_up_proj",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_sparse_indexer",
+      "op_type": "sparse_indexer",
+      "inputs": [
+        {
+          "name": "q_absorbed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "selected_indices",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "int32"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "top_k": 2048,
+        "indexer_kind": "mla_indexer"
+      },
+      "execution": {},
+      "name": "sparse_topk_indexer",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_mla_attn",
+      "op_type": "attention",
+      "inputs": [
+        {
+          "name": "q_absorbed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "selected_indices",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "int32"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "mla_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "attention_kind": "mla",
+        "num_q_heads": 16,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "sparse": true
+      },
+      "execution": {},
+      "name": "mla_attention",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_swa_attn",
+      "op_type": "attention",
+      "inputs": [
+        {
+          "name": "enc_normed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "swa_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "attention_kind": "swa",
+        "window_size": 4096,
+        "num_q_heads": 16
+      },
+      "execution": {},
+      "name": "sliding_window_attention",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_attn_merge",
+      "op_type": "elementwise",
+      "inputs": [
+        {
+          "name": "mla_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "swa_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "enc_attn_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "elementwise_kind": "add"
+      },
+      "execution": {},
+      "name": "hybrid_attn_merge",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_o_proj",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "enc_attn_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_o",
+          "shape": [
+            "H",
+            "H"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "enc_attn_proj",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {},
+      "execution": {},
+      "name": "o_proj_gemm",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_residual_1",
+      "op_type": "elementwise",
+      "inputs": [
+        {
+          "name": "hidden",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "enc_attn_proj",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "enc_hidden_1",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "elementwise_kind": "add"
+      },
+      "execution": {},
+      "name": "residual_add",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_mlp_norm",
+      "op_type": "norm",
+      "inputs": [
+        {
+          "name": "enc_hidden_1",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "norm_weight",
+          "shape": [
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "enc_normed_mlp",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "norm_kind": "rmsnorm"
+      },
+      "execution": {},
+      "name": "rms_norm_mlp",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_gate_up",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "enc_normed_mlp",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_gate_up",
+          "shape": [
+            "H",
+            11264
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "enc_gate_up",
+          "shape": [
+            "M",
+            11264
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {},
+      "execution": {},
+      "name": "swiglu_gate_up",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_silu",
+      "op_type": "activation",
+      "inputs": [
+        {
+          "name": "enc_gate_up",
+          "shape": [
+            "M",
+            11264
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "enc_act",
+          "shape": [
+            "M",
+            5632
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "activation_kind": "silu"
+      },
+      "execution": {},
+      "name": "silu",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_down",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "enc_act",
+          "shape": [
+            "M",
+            5632
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_down",
+          "shape": [
+            5632,
+            "H"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "enc_mlp_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {},
+      "execution": {},
+      "name": "swiglu_down",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "enc_residual_2",
+      "op_type": "elementwise",
+      "inputs": [
+        {
+          "name": "enc_hidden_1",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "enc_mlp_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "enc_block_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "elementwise_kind": "add"
+      },
+      "execution": {},
+      "name": "residual_add_mlp",
+      "layer_group_id": "encoder_layer"
+    },
+    {
+      "node_id": "dec_input_norm",
+      "op_type": "norm",
+      "inputs": [
+        {
+          "name": "enc_block_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "norm_weight",
+          "shape": [
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_normed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "norm_kind": "rmsnorm"
+      },
+      "execution": {},
+      "name": "rms_norm",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_wqkv_a",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "dec_normed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_qkv_a",
+          "shape": [
+            "H",
+            "RANK"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {
+        "low_rank_kv": true,
+        "kv_rank": 512
+      },
+      "execution": {},
+      "name": "low_rank_kv_down_proj",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_q_b",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "dec_kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "q_b",
+          "shape": [
+            "RANK",
+            "H"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_q_absorbed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {
+        "absorbed_q": true
+      },
+      "execution": {},
+      "name": "absorbed_q_up_proj",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_sparse_indexer",
+      "op_type": "sparse_indexer",
+      "inputs": [
+        {
+          "name": "dec_q_absorbed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_selected_indices",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "int32"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "top_k": 2048,
+        "indexer_kind": "mla_indexer"
+      },
+      "execution": {},
+      "name": "sparse_topk_indexer",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_mla_attn",
+      "op_type": "attention",
+      "inputs": [
+        {
+          "name": "dec_q_absorbed",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_kv_compressed",
+          "shape": [
+            "M",
+            "RANK"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_selected_indices",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "int32"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_mla_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "attention_kind": "mla",
+        "num_q_heads": 16,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "kv_share_source_layer": "encoder_layer"
+      },
+      "execution": {},
+      "name": "mla_attention",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_o_proj",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "dec_mla_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_o",
+          "shape": [
+            "H",
+            "H"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_attn_proj",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {},
+      "execution": {},
+      "name": "o_proj_gemm",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_residual_1",
+      "op_type": "elementwise",
+      "inputs": [
+        {
+          "name": "enc_block_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_attn_proj",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_hidden_1",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "elementwise_kind": "add"
+      },
+      "execution": {},
+      "name": "residual_add",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_moe_norm",
+      "op_type": "norm",
+      "inputs": [
+        {
+          "name": "dec_hidden_1",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "norm_weight",
+          "shape": [
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_moe_input",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "norm_kind": "rmsnorm"
+      },
+      "execution": {},
+      "name": "rms_norm_moe",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_moe_router",
+      "op_type": "moe_router",
+      "inputs": [
+        {
+          "name": "dec_moe_input",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "router_weight",
+          "shape": [
+            "H",
+            "N_ROUTED_EXPERTS"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_routing_weights",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_expert_indices",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "int32"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "top_k": 2,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "routing_strategy": "softmax_topk"
+      },
+      "execution": {},
+      "name": "topk_router",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_ep_dispatch",
+      "op_type": "collective",
+      "inputs": [
+        {
+          "name": "dec_moe_input",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_dispatched_tokens",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "collective_kind": "all_to_all",
+        "ep_size": 8,
+        "phase": "dispatch"
+      },
+      "execution": {},
+      "name": "ep_all_to_all_dispatch",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_grouped_experts",
+      "op_type": "grouped_gemm",
+      "inputs": [
+        {
+          "name": "dec_dispatched_tokens",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_expert_indices",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "int32"
+        },
+        {
+          "name": "dec_routing_weights",
+          "shape": [
+            "M",
+            "TOP_K"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "expert_weights",
+          "shape": [
+            "N_ROUTED_EXPERTS",
+            "H",
+            5632
+          ],
+          "dtype": "fp4"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_routed_local",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp4",
+      "attributes": {
+        "n_routed_experts": 8,
+        "top_k": 2,
+        "grouped": "expert_parallel"
+      },
+      "execution": {},
+      "name": "routed_experts_grouped_gemm",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_ep_combine",
+      "op_type": "collective",
+      "inputs": [
+        {
+          "name": "dec_routed_local",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_routed_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "collective_kind": "all_to_all",
+        "ep_size": 8,
+        "phase": "combine"
+      },
+      "execution": {},
+      "name": "ep_all_to_all_combine",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_shared_expert",
+      "op_type": "gemm",
+      "inputs": [
+        {
+          "name": "dec_moe_input",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "shared_expert_weights",
+          "shape": [
+            "H",
+            11264
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dec_shared_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {
+        "n_shared_experts": 1
+      },
+      "execution": {},
+      "name": "shared_expert_gemm",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_moe_combine",
+      "op_type": "elementwise",
+      "inputs": [
+        {
+          "name": "dec_routed_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_shared_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_moe_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "elementwise_kind": "add"
+      },
+      "execution": {},
+      "name": "moe_combine",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "dec_residual_2",
+      "op_type": "elementwise",
+      "inputs": [
+        {
+          "name": "dec_hidden_1",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "dec_moe_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [],
+      "outputs": [
+        {
+          "name": "dec_block_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "elementwise_kind": "add"
+      },
+      "execution": {},
+      "name": "residual_add_moe",
+      "layer_group_id": "decoder_layer"
+    },
+    {
+      "node_id": "final_norm",
+      "op_type": "norm",
+      "inputs": [
+        {
+          "name": "dec_block_out",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "norm_weight",
+          "shape": [
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "final_hidden",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "bf16",
+      "attributes": {
+        "norm_kind": "rmsnorm"
+      },
+      "execution": {},
+      "name": "final_rms_norm",
+      "layer_group_id": "lm_head_group"
+    },
+    {
+      "node_id": "lm_head",
+      "op_type": "lm_head",
+      "inputs": [
+        {
+          "name": "final_hidden",
+          "shape": [
+            "M",
+            "H"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "weights": [
+        {
+          "name": "w_lm_head",
+          "shape": [
+            "H",
+            "V"
+          ],
+          "dtype": "fp8"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "logits",
+          "shape": [
+            "M",
+            "V"
+          ],
+          "dtype": "bf16"
+        }
+      ],
+      "compute_dtype": "fp8",
+      "attributes": {},
+      "execution": {},
+      "name": "lm_head",
+      "layer_group_id": "lm_head_group"
+    }
+  ],
+  "edges": [
+    {
+      "src": "embed",
+      "dst": "enc_input_norm",
+      "edge_kind": "tensor",
+      "tensor_name": "hidden"
+    },
+    {
+      "src": "enc_input_norm",
+      "dst": "enc_wqkv_a",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_normed"
+    },
+    {
+      "src": "enc_wqkv_a",
+      "dst": "enc_q_b",
+      "edge_kind": "tensor",
+      "tensor_name": "kv_compressed"
+    },
+    {
+      "src": "enc_q_b",
+      "dst": "enc_sparse_indexer",
+      "edge_kind": "tensor",
+      "tensor_name": "q_absorbed"
+    },
+    {
+      "src": "enc_sparse_indexer",
+      "dst": "enc_mla_attn",
+      "edge_kind": "control",
+      "tensor_name": "selected_indices"
+    },
+    {
+      "src": "enc_q_b",
+      "dst": "enc_mla_attn",
+      "edge_kind": "tensor",
+      "tensor_name": "q_absorbed"
+    },
+    {
+      "src": "enc_input_norm",
+      "dst": "enc_swa_attn",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_normed"
+    },
+    {
+      "src": "enc_mla_attn",
+      "dst": "enc_attn_merge",
+      "edge_kind": "tensor",
+      "tensor_name": "mla_out"
+    },
+    {
+      "src": "enc_swa_attn",
+      "dst": "enc_attn_merge",
+      "edge_kind": "tensor",
+      "tensor_name": "swa_out"
+    },
+    {
+      "src": "enc_attn_merge",
+      "dst": "enc_o_proj",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_attn_out"
+    },
+    {
+      "src": "enc_o_proj",
+      "dst": "enc_residual_1",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_attn_proj"
+    },
+    {
+      "src": "enc_residual_1",
+      "dst": "enc_mlp_norm",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_hidden_1"
+    },
+    {
+      "src": "enc_mlp_norm",
+      "dst": "enc_gate_up",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_normed_mlp"
+    },
+    {
+      "src": "enc_gate_up",
+      "dst": "enc_silu",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_gate_up"
+    },
+    {
+      "src": "enc_silu",
+      "dst": "enc_down",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_act"
+    },
+    {
+      "src": "enc_down",
+      "dst": "enc_residual_2",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_mlp_out"
+    },
+    {
+      "src": "enc_residual_2",
+      "dst": "dec_input_norm",
+      "edge_kind": "tensor",
+      "tensor_name": "enc_block_out"
+    },
+    {
+      "src": "dec_input_norm",
+      "dst": "dec_wqkv_a",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_normed"
+    },
+    {
+      "src": "dec_wqkv_a",
+      "dst": "dec_q_b",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_kv_compressed"
+    },
+    {
+      "src": "dec_q_b",
+      "dst": "dec_sparse_indexer",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_q_absorbed"
+    },
+    {
+      "src": "dec_sparse_indexer",
+      "dst": "dec_mla_attn",
+      "edge_kind": "control",
+      "tensor_name": "dec_selected_indices"
+    },
+    {
+      "src": "dec_q_b",
+      "dst": "dec_mla_attn",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_q_absorbed"
+    },
+    {
+      "src": "enc_mla_attn",
+      "dst": "dec_mla_attn",
+      "edge_kind": "kv_share",
+      "tensor_name": "shared_kv_cache"
+    },
+    {
+      "src": "dec_mla_attn",
+      "dst": "dec_o_proj",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_mla_out"
+    },
+    {
+      "src": "dec_o_proj",
+      "dst": "dec_residual_1",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_attn_proj"
+    },
+    {
+      "src": "dec_residual_1",
+      "dst": "dec_moe_norm",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_hidden_1"
+    },
+    {
+      "src": "dec_moe_norm",
+      "dst": "dec_moe_router",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_moe_input"
+    },
+    {
+      "src": "dec_moe_norm",
+      "dst": "dec_ep_dispatch",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_moe_input"
+    },
+    {
+      "src": "dec_ep_dispatch",
+      "dst": "dec_grouped_experts",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_dispatched_tokens"
+    },
+    {
+      "src": "dec_moe_norm",
+      "dst": "dec_shared_expert",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_moe_input"
+    },
+    {
+      "src": "dec_moe_router",
+      "dst": "dec_grouped_experts",
+      "edge_kind": "control"
+    },
+    {
+      "src": "dec_grouped_experts",
+      "dst": "dec_ep_combine",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_routed_local"
+    },
+    {
+      "src": "dec_ep_combine",
+      "dst": "dec_moe_combine",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_routed_out"
+    },
+    {
+      "src": "dec_shared_expert",
+      "dst": "dec_moe_combine",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_shared_out"
+    },
+    {
+      "src": "dec_moe_combine",
+      "dst": "dec_residual_2",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_moe_out"
+    },
+    {
+      "src": "dec_residual_2",
+      "dst": "final_norm",
+      "edge_kind": "tensor",
+      "tensor_name": "dec_block_out"
+    },
+    {
+      "src": "final_norm",
+      "dst": "lm_head",
+      "edge_kind": "tensor",
+      "tensor_name": "final_hidden"
+    }
+  ]
+}
