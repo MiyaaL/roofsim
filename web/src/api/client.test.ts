@@ -36,6 +36,7 @@ describe('RoofSimClient (recorded fixtures)', () => {
     await client.lower({ graph, deployment: dep, role: 'decode', graph_patch: null });
     await client.fuse({ graph, group: { group_id: 'g', member_node_ids: ['a', 'b'] }, deployment: null });
     await client.unfuse({ graph, group_id: 'g' });
+    await client.apply({ graph, graph_patch: null, deployment: null });
     await client.expand(graph);
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
       'POST /api/v1/validate',
@@ -43,12 +44,14 @@ describe('RoofSimClient (recorded fixtures)', () => {
       'POST /api/v1/graph/lower',
       'POST /api/v1/graph/patch/fuse',
       'POST /api/v1/graph/patch/unfuse',
+      'POST /api/v1/graph/patch/apply',
       'POST /api/v1/graph/expand',
     ]);
     expect(calls[0]!.body).toEqual({ kind: 'deployment', document: dep });
     // null optionals are stripped so pydantic defaults apply (extra="forbid" bodies).
     expect(Object.keys(calls[2]!.body as object).sort()).toEqual(['deployment', 'graph', 'role']);
     expect(Object.keys(calls[3]!.body as object).sort()).toEqual(['graph', 'group']);
+    expect(Object.keys(calls[5]!.body as object)).toEqual(['graph']);
   });
 
   it('simulate / sweep responses carry what the Studio renders', async () => {
@@ -68,6 +71,7 @@ describe('RoofSimClient (recorded fixtures)', () => {
   it.each([
     ['400 domain_error', F.routesError, 400, 'domain_error', /Unknown cluster node/],
     ['400 domain_error (fuse)', F.fuseError, 400, 'domain_error', /unknown node ids/],
+    ['400 deployment_required (apply)', F.applyDeploymentRequired, 400, 'deployment_required', /deployment .* must be supplied/],
     ['400 unbound_symbols', F.error400Unbound, 400, 'unbound_symbols', /Unbound symbolic/],
     ['404 not_found', F.error404, 404, 'not_found', /not found/],
     ['422 request_validation', F.error422, 422, 'request_validation', /Malformed/],
@@ -82,6 +86,13 @@ describe('RoofSimClient (recorded fixtures)', () => {
     expect(e.type).toBe(type);
     expect(e.message).toMatch(msg);
     expect(e.details).toEqual(rec.body.error.details);
+  });
+
+  it('apply returns the recorded patched graph', async () => {
+    const { client } = make();
+    const res = await client.apply({ graph: F.sampleGraph.body, graph_patch: F.apply.request.graph_patch as never });
+    expect(res.graph).toEqual(F.apply.body.graph);
+    expect(res.graph.nodes.some((n) => n.node_id === 'qkv_attn' && n.op_type === 'fused_supernode')).toBe(true);
   });
 
   it('unbound_symbols details carry the symbols list', async () => {

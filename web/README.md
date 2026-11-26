@@ -40,6 +40,8 @@ Real-browser layout tests (Playwright, `web/e2e/`): they start `roofsim serve`
 on a free loopback port serving `web/dist` and assert geometry (hidden tab
 panels, Canvas 2 overlaps, Inspector overflow) at 1280×800, 1555×977 and
 2560×1272 for every bundled sample graph — jsdom performs no layout.
+`e2e/fusion.spec.ts` drives real fuse / unfuse flows on Canvas 2 (incl. un-fusing the
+`sglang_megamoe` preset group) and re-checks those invariants with a supernode present.
 
 ```bash
 npx playwright install chromium        # once
@@ -89,9 +91,11 @@ src/
   refresh debounced (350 ms) after committed edits; text fields commit on blur / Enter,
   never per keystroke. Simulations run only on **Run** / **Run sweep**, can be
   cancelled, and a new run aborts the previous one.
-* **Canvas 2 views**: *Source* shows the document graph, or — when `graph_patch` has
-  groups — the graph returned by `/graph/patch/fuse` (preset fusions are not applied
-  there unless the patch un-fuses a preset group, which needs the preset to resolve).
+* **Canvas 2 views**: *Source* shows the document graph, or — when `graph_patch` is not
+  empty — the graph returned by `/graph/patch/apply` (one call with the whole patch).
+  Preset fusions are not applied there unless the patch has `unfuse` entries: those name
+  preset groups, so the deployment is sent and the preset resolves them. Without a
+  deployment the API's `deployment_required` 400 is shown as a toast.
   *Lowered* shows `/graph/lower` for the selected role (preset + patch + sharding).
   Bound colouring uses the selected result row: top-level ops from `ops`, supernode
   members from `records[i].result.op_results[].members`, each tagged with an icon and
@@ -102,14 +106,6 @@ src/
   `tests/test_web_api_fixtures.py` (Python) fails when the committed fixtures no longer
   match the live API. Regenerate with
   `PYTHONPATH=src python3 web/scripts/record_fixtures.py`.
-
-### Known API gaps (worked around, not changed)
-
-* There is no patch-only "apply graph_patch" endpoint: the Source-view preview replays
-  the last patch group through `/graph/patch/fuse`. A patch holding only `unfuse`
-  entries has nothing to replay, so its effect is shown in the Lowered view only.
-* `/graph/patch/fuse|unfuse` reject `unfuse` entries without a deployment (no preset to
-  resolve them); the Studio sends the deployment only in that case.
 
 ## Dependencies
 

@@ -1,0 +1,25 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/graph/patch/apply",
+  "graph_patch": {
+   "schema_version": "0.1",
+   "fusion_groups": [],
+   "unfuse": [
+    "dec_grouped_experts__megamoe"
+   ]
+  }
+ },
+ "status": 400,
+ "body": {
+  "error": {
+   "type": "deployment_required",
+   "message": "graph_patch.unfuse references fusion group(s) 'dec_grouped_experts__megamoe' that are not supernodes of the graph; unfuse entries name preset-created groups, so a deployment (fusion preset in deployment.fusions) must be supplied",
+   "details": {
+    "group_ids": [
+     "dec_grouped_experts__megamoe"
+    ]
+   }
+  }
+ }
+}

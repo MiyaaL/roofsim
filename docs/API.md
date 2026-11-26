@@ -44,6 +44,7 @@ The transport-free operations live in `roofsim.api.service` (usable without Fast
 | `POST /graph/lower` | `{graph, deployment, role?, bindings?, graph_patch?, hardware?}` | `{graph}` = `lower_graph(...)` |
 | `POST /graph/patch/fuse` | `{graph, graph_patch?, group: {group_id, member_node_ids, fusion_kind?, comm_sm_fraction?}, deployment?}` | `{graph_patch, graph}` |
 | `POST /graph/patch/unfuse` | `{graph, graph_patch?, group_id, deployment?}` | `{graph_patch, graph}` |
+| `POST /graph/patch/apply` | `{graph, graph_patch?, deployment?}` | `{graph}` = graph with the patch (+ deployment preset) applied |
 | `POST /graph/expand` | `{graph}` | `{graph}` = `expand_layer_groups()` |
 | `POST /simulate` | `{graph, hardware, deployment, workload, scenario?, role?, mode?, bindings?, graph_patch?}` | `{format, records, summary, ops}` |
 | `POST /sweep` | simulate body + `params: {key: [values]}`, `max_points?` | `{format, records, summary, ops, n_points, n_ok, n_error}` |
@@ -69,6 +70,20 @@ patch group, or — for a preset-created supernode — appends its id to `graph_
 Fusing with a patch and then calling `/graph/lower` with the same patch gives the same
 supernodes as `lower_graph(graph, deployment, role, graph_patch=patch)`.
 
+`apply` returns just `{graph}`: the patch applied exactly as fuse/unfuse apply it after
+editing (same `FusionPass`-only code path). `graph` may be the original graph or any graph
+returned by fuse/unfuse/apply (every `graph_patch` supernode is undone first, so the result
+only depends on the source graph and the patch). An empty / `null` patch applies only the
+preset (`none` without a deployment ⇒ the graph is returned unchanged). `deployment` only
+contributes its `fusions` block; `graph_patch_path` stays rejected.
+
+**`unfuse` entries need a deployment.** `graph_patch.unfuse` names preset-created groups,
+so for `fuse`, `unfuse` and `apply` an `unfuse` entry that is not a supernode of the
+request `graph` can only be resolved with the preset. Without a `deployment` such a
+request fails with **400** `deployment_required`, `details.group_ids` listing the
+offending ids. With a deployment, an id the preset does not create either is a plain
+400 `domain_error`.
+
 ### Sweep parameters
 
 `params` keys use the CLI `--param` grammar: `batch_size_per_gpu|context_len|new_input_len`,
@@ -81,7 +96,7 @@ may lower but never raise the server cap) → **422** `sweep_too_large`.
 
 | Status | When | Body |
 | :--- | :--- | :--- |
-| 400 | Domain error: invalid / wrong-kind document, invalid patch or group (unknown ids, overlap, cross-layer-group, cycle), unknown preset / scenario / role, rank mismatch, unbound symbols, disallowed server path | `{"error": {"type", "message", "details"?}}`; `type` ∈ `invalid_document`, `usage_error`, `unbound_symbols` (`details.symbols`), `domain_error` |
+| 400 | Domain error: invalid / wrong-kind document, invalid patch or group (unknown ids, overlap, cross-layer-group, cycle), unknown preset / scenario / role, rank mismatch, unbound symbols, disallowed server path | `{"error": {"type", "message", "details"?}}`; `type` ∈ `invalid_document`, `usage_error`, `unbound_symbols` (`details.symbols`), `deployment_required` (`details.group_ids`), `domain_error` |
 | 404 | Unknown schema / sample / export format / route (incl. path-traversal attempts) | `{"error": {"type": "not_found", "message"}}` |
 | 422 | Malformed body (pydantic) or sweep over the cap | `{"error": {"type": "request_validation" \| "sweep_too_large", "message", "details"}}` |
 | 500 | Anything else | `{"error": {"type": "internal_error", "message": "Internal server error"}}` (no stack trace) |
@@ -119,6 +134,15 @@ curl -s -X POST $API/graph/patch/fuse -H 'content-type: application/json' \
   > $S/fused.json && jq '.graph_patch' $S/fused.json
 curl -s -X POST $API/graph/patch/unfuse -H 'content-type: application/json' \
   -d "$(jq '{graph, graph_patch, group_id:"qkv_attn"}' $S/fused.json)" | jq '.graph_patch'
+curl -s -X POST $API/graph/patch/apply -H 'content-type: application/json' \
+  -d "$(jq --slurpfile g $S/mini_sparse_moe.json '{graph:$g[0], graph_patch}' $S/fused.json)" \
+  | jq '[.graph.nodes[] | select(.op_type=="fused_supernode") | .node_id]'      # ["qkv_attn"]
+curl -s -X POST $API/graph/patch/apply -H 'content-type: application/json' \
+  -d "$(echo "$SIM" | jq '{graph, deployment, graph_patch:{unfuse:["dec_grouped_experts__megamoe"]}}')" \
+  | jq '[.graph.nodes[] | select(.op_type=="fused_supernode")] | length'       # 0: preset group un-fused
+curl -s -X POST $API/graph/patch/apply -H 'content-type: application/json' \
+  -d "$(echo "$SIM" | jq '{graph, graph_patch:{unfuse:["dec_grouped_experts__megamoe"]}}')" \
+  | jq '.error.type'                                                              # "deployment_required"
 curl -s -X POST $API/graph/expand -H 'content-type: application/json' \
   -d "$(echo "$SIM" | jq '{graph}')" | jq '.graph.nodes | length'
 curl -s -X POST $API/simulate -H 'content-type: application/json' -d "$SIM" \

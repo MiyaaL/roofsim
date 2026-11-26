@@ -228,6 +228,36 @@ describe('Studio shell', () => {
     await waitFor(() => expect(within(canvas).getAllByTestId('graph-node')).toHaveLength(F.sampleGraph.body.nodes.length));
   });
 
+  it('Source view shows an unfuse-only graph_patch via /graph/patch/apply', async () => {
+    const user = userEvent.setup();
+    const { store, calls } = await loaded();
+    const canvas = await openGraph(user);
+    await waitFor(() => expect(within(canvas).getAllByTestId('graph-node')).toHaveLength(F.sampleGraph.body.nodes.length));
+    act(() => store.getState().setDocument('graph_patch', F.applyUnfusePreset.request.graph_patch as never));
+    await waitFor(() => expect(calls.some((c) => c.path === '/api/v1/graph/patch/apply')).toBe(true));
+    await waitFor(() => expect(within(canvas).getAllByTestId('graph-node')).toHaveLength(F.applyUnfusePreset.body.graph.nodes.length));
+    expect(within(canvas).getByTestId('patch-summary')).toHaveTextContent('graph_patch: 0 group(s), 1 unfuse');
+    expect(canvas.querySelector('[data-node-id="dec_grouped_experts__megamoe"]')).toBeNull();
+    expect(canvas.textContent).not.toMatch(/see the Lowered view/);
+    expect(screen.queryByTestId('toast')).toBeNull();
+  });
+
+  it('an unfuse-only graph_patch without a deployment shows the deployment_required toast', async () => {
+    const user = userEvent.setup();
+    const { store } = await loaded();
+    const canvas = await openGraph(user);
+    act(() => {
+      store.getState().setDocument('deployment', null);
+      store.getState().setDocument('graph_patch', F.applyDeploymentRequired.request.graph_patch as never);
+    });
+    const toast = await screen.findByTestId('toast');
+    expect(toast).toHaveTextContent('graph_patch preview');
+    expect(toast).toHaveTextContent('deployment_required');
+    expect(toast).toHaveTextContent('must be supplied');
+    // the source graph stays visible with the error inline
+    expect(within(canvas).getAllByTestId('graph-node')).toHaveLength(F.sampleGraph.body.nodes.length);
+  });
+
   it('a 400 from the API is surfaced in a toast with type and message', async () => {
     const user = userEvent.setup();
     const { store } = renderStudio({ 'POST /api/v1/simulate': () => F.error400Unbound });

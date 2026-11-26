@@ -137,24 +137,23 @@ export function BoundLegend() {
 }
 
 /** The graph currently displayed on Canvas 2 and its status. */
-export function useDisplayedGraph(): { view: GraphDoc | null; note: string | null; loading: boolean; error: string | null } {
+export function useDisplayedGraph(): { view: GraphDoc | null; loading: boolean; error: string | null } {
   const docs = useDocs();
   const graphView = useStudio((s) => s.graphView);
   const lowered = useStudio((s) => s.lowered);
   const fused = useStudio((s) => s.fused);
   const preview = useStudio((s) => s.preview);
-  if (!docs.graph) return { view: null, note: null, loading: false, error: null };
+  if (!docs.graph) return { view: null, loading: false, error: null };
   if (graphView === 'lowered') {
-    return { view: lowered.data, note: null, loading: lowered.status === 'loading', error: lowered.status === 'error' ? lowered.error : null };
+    return { view: lowered.data, loading: lowered.status === 'loading', error: lowered.status === 'error' ? lowered.error : null };
   }
-  if (isPatchEmpty(docs.graph_patch)) return { view: docs.graph, note: null, loading: false, error: null };
+  if (isPatchEmpty(docs.graph_patch)) return { view: docs.graph, loading: false, error: null };
   const key = previewKey(docs);
   const f = key ? fused[key] : undefined;
-  if (f) return { view: f, note: null, loading: false, error: null };
+  if (f) return { view: f, loading: false, error: null };
   const p = preview.key === key ? preview : { status: 'loading', error: null };
   return {
     view: docs.graph,
-    note: p.status === 'unavailable' ? 'graph_patch only un-fuses preset groups — see the Lowered view.' : null,
     loading: p.status === 'loading' || p.status === 'idle',
     error: p.status === 'error' ? p.error : null,
   };
@@ -163,7 +162,7 @@ export function useDisplayedGraph(): { view: GraphDoc | null; note: string | nul
 export function GraphCanvas() {
   const docs = useDocs();
   const s = useStudio((st) => st);
-  const { view, note, loading, error } = useDisplayedGraph();
+  const { view, loading, error } = useDisplayedGraph();
   const [fuseOpen, setFuseOpen] = useState(false);
   const sim = s.simulation;
   const bounds = useMemo(() => (sim.status === 'ok' && sim.data ? nodeBounds(sim.data, sim.rowIndex) : new Map()), [sim.status, sim.data, sim.rowIndex]);
@@ -276,7 +275,6 @@ export function GraphCanvas() {
       </div>
       {loading ? <Loading label={s.graphView === 'lowered' ? 'Lowering graph…' : 'Applying graph_patch…'} /> : null}
       {error ? <ErrorBox>{error}</ErrorBox> : null}
-      {note ? <p className="hint">{note}</p> : null}
       <div className="canvas" aria-label="Compute graph canvas">
         {view ? (
           <ReactFlow
