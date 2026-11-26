@@ -24,8 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from api_support import (  # noqa: E402
     API,
     HAS_SERVER,
+    HAS_UVICORN,
     ROOT,
     SKIP_REASON,
+    UVICORN_SKIP_REASON,
     base_args,
     cli_json_records,
     client,
@@ -487,13 +489,64 @@ class TestImportBoundary(unittest.TestCase):
             self.assertIn(flag, proc.stdout)
 
 
-@unittest.skipUnless(HAS_SERVER, SKIP_REASON)
+class TestServeWithoutUvicorn(unittest.TestCase):
+    """Dependency state (b): fastapi (+httpx) importable but ``uvicorn`` blocked (= the ``dev`` extra
+    before uvicorn was added). Runs in a subprocess so the blocker never leaks into this interpreter."""
+
+    def _run(self, code: str, *argv: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        prelude = "import sys\nsys.modules['uvicorn'] = None\n"
+        return subprocess.run([sys.executable, "-c", prelude + code, *argv], capture_output=True, text=True, env=env)
+
+    def test_serve_without_uvicorn_exits_2_with_hint(self):
+        code = "from roofsim.cli import main\nsys.exit(main(['serve']))\n"
+        proc = self._run(code)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("pip install roofsim[server]", proc.stderr)
+
+    def test_serve_bad_static_checked_before_deps(self):
+        code = "from roofsim.cli import main\nsys.exit(main(['serve', '--static', '/nonexistent-roofsim-dir']))\n"
+        proc = self._run(code)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("--static", proc.stderr)
+        self.assertNotIn("pip install roofsim[server]", proc.stderr)
+
+    def test_server_available_flags(self):
+        code = (
+            "import roofsim.api as a\n"
+            "assert not a.server_available(require_uvicorn=True)\n"
+        )
+        proc = self._run(code)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipUnless(HAS_SERVER, SKIP_REASON)
+    def test_app_works_without_uvicorn(self):
+        code = (
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from api_support import client, sim_body\n"
+            "c = client()\n"
+            "assert c.get('/api/v1/health').status_code == 200\n"
+            "r = c.post('/api/v1/simulate', json=sim_body())\n"
+            "assert r.status_code == 200, r.text\n"
+            "assert sys.modules.get('uvicorn') is None\n"
+        )
+        proc = self._run(code, str(ROOT / "tests"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class TestServeBadStatic(unittest.TestCase):
+    def test_serve_bad_static(self):
+        """``--static`` validation needs no server deps: same result in every dependency state."""
+        from cli_support import run_cli
+
+        code, _, err = run_cli(["serve", "--static", "/nonexistent-roofsim-dir"])
+        self.assertEqual(code, 2)
+        self.assertIn("--static", err)
+
+
+@unittest.skipUnless(HAS_UVICORN, UVICORN_SKIP_REASON)
 class TestServeCommand(unittest.TestCase):
     def test_serve_wires_uvicorn(self):
-        import importlib.util
-
-        if importlib.util.find_spec("uvicorn") is None:
-            self.skipTest("uvicorn not installed")
         from roofsim.cli import main
 
         with mock.patch("uvicorn.run") as run:
@@ -506,13 +559,18 @@ class TestServeCommand(unittest.TestCase):
         r = TestClient(app).get("/api/v1/health", headers={"Origin": "http://localhost:5173"})
         self.assertEqual(r.headers.get("access-control-allow-origin"), "http://localhost:5173")
 
-    def test_serve_bad_static(self):
-        from cli_support import run_cli
+    def test_serve_static_dir_mounted(self):
+        from roofsim.cli import main
 
-        code, _, err = run_cli(["serve", "--static", "/nonexistent-roofsim-dir"])
-        self.assertEqual(code, 2)
-        self.assertIn("--static", err)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "index.html").write_text("<html>roofsim</html>")
+            with mock.patch("uvicorn.run") as run:
+                self.assertEqual(main(["serve", "--static", d]), 0)
+            from fastapi.testclient import TestClient
 
+            r = TestClient(run.call_args.args[0]).get("/")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("roofsim", r.text)
 
 if __name__ == "__main__":
     unittest.main()

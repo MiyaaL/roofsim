@@ -32,6 +32,8 @@ def _has(mod: str) -> bool:
 
 HAS_SERVER = all(_has(m) for m in ("fastapi", "pydantic", "httpx"))
 SKIP_REASON = "fastapi/pydantic/httpx not installed (pip install roofsim[server] httpx)"
+HAS_UVICORN = HAS_SERVER and _has("uvicorn")
+UVICORN_SKIP_REASON = "fastapi/httpx/uvicorn not installed (pip install roofsim[server] httpx)"
 API = "/api/v1"
 
 

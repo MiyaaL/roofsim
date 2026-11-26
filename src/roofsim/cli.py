@@ -212,6 +212,11 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     from roofsim.api import SERVER_EXTRA_HINT, server_available
 
+    # Pure argument validation first: needs no server dependencies.
+    static = Path(args.static) if args.static else None
+    if static is not None and not static.is_dir():
+        print(f"error: --static directory not found: {static}", file=sys.stderr)
+        return EXIT_USAGE
     if not server_available(require_uvicorn=True):
         print(f"error: roofsim serve needs the optional server extra: {SERVER_EXTRA_HINT}", file=sys.stderr)
         return EXIT_USAGE
@@ -219,10 +224,6 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     from roofsim.api import DEV_CORS_ORIGINS, create_app
 
-    static = Path(args.static) if args.static else None
-    if static is not None and not static.is_dir():
-        print(f"error: --static directory not found: {static}", file=sys.stderr)
-        return EXIT_USAGE
     app = create_app(static_dir=static, cors_origins=list(DEV_CORS_ORIGINS) if args.dev else None)
     print(f"[serve] RoofSim API on http://{args.host}:{args.port}/api/docs", file=sys.stderr)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

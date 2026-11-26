@@ -25,6 +25,7 @@ dev = [
   "pyyaml>=6.0",
   "fastapi>=0.115",
   "httpx>=0.27",
+  "uvicorn>=0.30",
 ]
 
 [project.scripts]
