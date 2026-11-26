@@ -9,6 +9,7 @@
     "S_ctx": "S_ctx",
     "H": 2048,
     "RANK": 512,
+    "ROPE_DIM": 64,
     "V": 32000,
     "TOP_K": 2048,
     "N_ROUTED_EXPERTS": 8,
@@ -264,6 +265,15 @@
           "shape": [
             "M",
             "RANK"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "shared_kv_cache",
+          "shape": [
+            "B",
+            "S_ctx",
+            "RANK + ROPE_DIM"
           ],
           "dtype": "bf16"
         },
@@ -823,6 +833,15 @@
           "shape": [
             "M",
             "RANK"
+          ],
+          "dtype": "bf16"
+        },
+        {
+          "name": "shared_kv_cache",
+          "shape": [
+            "B",
+            "S_ctx",
+            "RANK + ROPE_DIM"
           ],
           "dtype": "bf16"
         },

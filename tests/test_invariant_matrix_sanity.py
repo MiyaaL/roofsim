@@ -91,7 +91,7 @@ class TestSimulationMatrixSanity(unittest.TestCase):
                 cls.tracker.record(*key)
         cls.elapsed_s = time.perf_counter() - t0
         notes = {
-            m: "(declares KV cache)" if im.declares_kv_cache(im.graph(m)) else "(no KV cache, #38)"
+            m: "(declares KV cache)" if im.declares_kv_cache(im.graph(m)) else "(NO KV cache)"
             for m in im.MODELS
         }
         print(

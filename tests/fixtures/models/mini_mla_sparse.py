@@ -149,6 +149,7 @@ def build_simgraph() -> SimGraph:
                 inputs=[
                     _tensor("q_absorbed", ["M", h]),
                     _tensor("kv_compressed", ["M", rank]),
+                    _tensor("shared_kv_cache", ["B", "S_ctx", "RANK + ROPE_DIM"]),
                     _tensor("selected_indices", ["M", "TOP_K"], "int32"),
                 ],
                 outputs=[_tensor("mla_out", ["M", h])],
@@ -336,6 +337,7 @@ def build_simgraph() -> SimGraph:
                 inputs=[
                     _tensor("dec_q_absorbed", ["M", h]),
                     _tensor("dec_kv_compressed", ["M", rank]),
+                    _tensor("shared_kv_cache", ["B", "S_ctx", "RANK + ROPE_DIM"]),
                     _tensor("dec_selected_indices", ["M", "TOP_K"], "int32"),
                 ],
                 outputs=[_tensor("dec_mla_out", ["M", h])],
@@ -569,6 +571,7 @@ def build_simgraph() -> SimGraph:
         "S_ctx": "S_ctx",
         "H": 2048,
         "RANK": 512,
+        "ROPE_DIM": 64,  # qk_rope_head_dim: MLA latent cache is [B, S_ctx, RANK + ROPE_DIM]
         "V": 32000,
         "TOP_K": 2048,
         "N_ROUTED_EXPERTS": 8,
