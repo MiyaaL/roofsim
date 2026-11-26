@@ -1,0 +1,11 @@
+{
+  "framework": "custom",
+  "rules": [
+    {"pattern": "my_kernels::fused_qkv_rope", "match": "exact", "canonical_op": "gemm",
+     "default_attributes": {"fused": "qkv_rope"}},
+    {"pattern": "my_kernels::*_attention*", "match": "glob", "canonical_op": "attention"},
+    {"pattern": "my_kernels::(dispatch|combine)_tokens", "match": "regex", "canonical_op": "collective",
+     "default_attributes": {"collective_kind": "all_to_all"}},
+    {"pattern": "my_kernels::debug_*", "match": "glob", "skip": true}
+  ]
+}
