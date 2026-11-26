@@ -388,10 +388,78 @@ def node_weight_bytes(node: SimNode, b: Mapping[str, int]) -> float:
 
 
 def node_activation_bytes(node: SimNode, b: Mapping[str, int]) -> float:
-    """Per-rank boundary activation bytes (inputs + outputs) of one node."""
+    """Per-rank boundary activation bytes (inputs + outputs) of one node.
+
+    For fused supernodes only tensors crossing the fusion boundary are counted
+    (see :func:`fused_boundary_activation_bytes`); megakernel-local intermediates
+    never touch HBM.
+    """
+    if _members(node):
+        return sum(fused_boundary_activation_bytes(node, b))
     return (_tensor_bytes(node.inputs, b) + _tensor_bytes(node.outputs, b)) / per_rank(node)[
         "activations"
     ]
+
+
+def flatten_fused_members(node: SimNode, _prefetch: bool = False) -> list[tuple[SimNode, bool]]:
+    """Leaf members of a (possibly nested) fused supernode in topological order.
+
+    Returns ``(leaf, prefetch)`` pairs; ``prefetch`` is true when the leaf sits
+    under any ``fusion_kind == "prefetch"`` supernode (billed to HBM only).
+    """
+    prefetch = _prefetch or node.attributes.get("fusion_kind") == "prefetch"
+    out: list[tuple[SimNode, bool]] = []
+    for m in _members(node):
+        if _members(m):
+            out.extend(flatten_fused_members(m, prefetch))
+        else:
+            out.append((m, prefetch))
+    return out
+
+
+def fused_boundary_activation_bytes(node: SimNode, b: Mapping[str, int]) -> list[float]:
+    """Per-leaf share of a fused supernode's boundary activation bytes (per rank).
+
+    Boundary rule (mirrors the M1-03 fusion contract, applied to the flattened
+    leaves so nested supernodes and hand-built containers behave identically):
+
+    * a leaf input counts iff no *earlier* leaf of the group produced it (each
+      external tensor is counted once, by its first consumer);
+    * a leaf output counts iff it is a declared output of the supernode (when the
+      supernode declares outputs) or, otherwise, no *later* leaf consumes it;
+    * each counted tensor is divided by the ``per_rank.activations`` divisor of the
+      leaf that reads/writes it, preserving per-member sharding semantics.
+    """
+    leaves = [leaf for leaf, _ in flatten_fused_members(node)]
+    declared_out = {t.name for t in node.outputs}
+    produced: set[str] = set()
+    seen_in: set[str] = set()
+    seen_out: set[str] = set()
+    later_consumed: list[set[str]] = []
+    acc: set[str] = set()
+    for leaf in reversed(leaves):
+        later_consumed.append(set(acc))
+        acc |= {t.name for t in leaf.inputs}
+    later_consumed.reverse()
+    shares: list[float] = []
+    for i, leaf in enumerate(leaves):
+        div = per_rank(leaf)["activations"]
+        total = 0.0
+        for t in leaf.inputs:
+            if t.name in produced or t.name in seen_in:
+                continue
+            seen_in.add(t.name)
+            total += t.nbytes(b)
+        for t in leaf.outputs:
+            produced.add(t.name)
+            if t.name in seen_out:
+                continue
+            external = t.name in declared_out if declared_out else t.name not in later_consumed[i]
+            if external:
+                seen_out.add(t.name)
+                total += t.nbytes(b)
+        shares.append(total / div)
+    return shares
 
 
 def node_kv_cache_bytes(node: SimNode, b: Mapping[str, int]) -> float:
@@ -571,15 +639,20 @@ class RooflineCostModel:
         return 0.0, 0.0, None
 
     # ------------------------------------------------------------------ #
-    def _raw_bounds(self, node: SimNode, eta_c: float, eta_h: float) -> dict[str, Any]:
+    def _raw_bounds(
+        self, node: SimNode, eta_c: float, eta_h: float, act_bytes: float | None = None
+    ) -> dict[str, Any]:
+        """Raw per-layer bounds; ``act_bytes`` overrides the node's own in/out bytes
+        (used for fused members, which are billed boundary bytes only)."""
         b = self.bindings
         pr = per_rank(node)
         try:
             flops = compute_flops(node, b) / pr["compute"]
             w_bytes = _tensor_bytes(node.weights, b) / pr["weights"]
-            act_bytes = (_tensor_bytes(node.inputs, b) + _tensor_bytes(node.outputs, b)) / pr[
-                "activations"
-            ]
+            if act_bytes is None:
+                act_bytes = (
+                    _tensor_bytes(node.inputs, b) + _tensor_bytes(node.outputs, b)
+                ) / pr["activations"]
         except ValueError as exc:
             raise ValueError(f"Cannot cost node {node.node_id!r}: {exc}") from exc
         res = None
@@ -673,26 +746,36 @@ class RooflineCostModel:
 
     def cost_node(self, node: SimNode, repeat: int = 1) -> OpCostResult:
         """Cost one lowered node (per rank, per layer; ``t_total = t_layer * repeat``)."""
-        members = _members(node)
-        if members:
-            return self._cost_fused(node, members, repeat)
+        if _members(node):
+            return self._cost_fused(node, repeat)
         eta = self._eta(node)
         raw = self._raw_bounds(node, *eta)
         ideal = raw if eta == (1.0, 1.0) else self._raw_bounds(node, 1.0, 1.0)
         return self._result(node, repeat, raw, ideal, eta)
 
-    def _cost_fused(self, node: SimNode, members: list[SimNode], repeat: int) -> OpCostResult:
-        prefetch = node.attributes.get("fusion_kind") == "prefetch"
+    def _cost_fused(self, node: SimNode, repeat: int) -> OpCostResult:
+        """Megakernel cost: Σ member bounds per resource, launch once, max over bounds.
+
+        Members are the flattened leaves (nested supernodes are recursed into).
+        Each leaf is billed only its share of the boundary activation bytes
+        (:func:`fused_boundary_activation_bytes`), so intra-group intermediates add
+        no HBM traffic. ``members`` in the result are these in-fusion contributions.
+        """
+        leaves = flatten_fused_members(node)
+        try:
+            shares = fused_boundary_activation_bytes(node, self.bindings)
+        except ValueError as exc:
+            raise ValueError(f"Cannot cost node {node.node_id!r}: {exc}") from exc
         member_results: list[OpCostResult] = []
         sums = {k: 0.0 for k in ("flops", "w_bytes", "act_bytes", "comm_bytes", "compute", "hbm", "comm")}
         ideal = {"compute": 0.0, "hbm": 0.0, "comm": 0.0}
         requires_dequant = False
         effective = None
         algorithms: list[str] = []
-        for m in members:
+        for (m, prefetch), share in zip(leaves, shares, strict=True):
             eta = self._eta(m)
-            raw = self._raw_bounds(m, *eta)
-            raw_ideal = raw if eta == (1.0, 1.0) else self._raw_bounds(m, 1.0, 1.0)
+            raw = self._raw_bounds(m, *eta, act_bytes=share)
+            raw_ideal = raw if eta == (1.0, 1.0) else self._raw_bounds(m, 1.0, 1.0, act_bytes=share)
             if prefetch:
                 raw = {**raw, "compute": 0.0, "comm": 0.0}
                 raw_ideal = {**raw_ideal, "compute": 0.0, "comm": 0.0}
@@ -725,6 +808,8 @@ __all__ = [
     "RooflineCostModel",
     "collective_time_s",
     "compute_flops",
+    "flatten_fused_members",
+    "fused_boundary_activation_bytes",
     "gemm_mnk",
     "get_flops_rule",
     "kv_cache_inputs",

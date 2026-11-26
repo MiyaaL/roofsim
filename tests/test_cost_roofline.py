@@ -17,6 +17,7 @@ from roofsim.cost.roofline import (  # noqa: E402
     collective_time_s,
     compute_flops,
     get_flops_rule,
+    node_activation_bytes,
     register_flops_rule,
 )
 from roofsim.engine.dag_scheduler import resolve_role_placements  # noqa: E402
@@ -320,13 +321,20 @@ class TestFusedSupernode(unittest.TestCase):
             members = self._members()
             fused = model.cost_node(_fused(members, "comm_compute"))
             singles = [model.cost_node(m) for m in members]
-            for attr in ("t_compute_ms", "t_hbm_ms", "t_comm_ms"):
+            for attr in ("t_compute_ms", "t_comm_ms"):
                 self.assertAlmostEqual(
                     getattr(fused, attr), sum(getattr(s, attr) for s in singles), delta=1e-15
                 )
+            # HBM: the gemm output ``y`` is consumed by ``add`` inside the group, so it
+            # is billed neither as the gemm output nor as the add input.
+            boundary = 4096 * 4096 * 2 + (256 * 4096 * 2) * 4  # w + x, z, payload, out
+            assert_rel(self, fused.hbm_weight_bytes + fused.hbm_act_kv_bytes, boundary)
+            assert_rel(self, fused.t_hbm_ms, boundary / 8e12 * 1e3)
+            self.assertLess(fused.t_hbm_ms, sum(s.t_hbm_ms for s in singles))
+            self.assertAlmostEqual(fused.t_hbm_ms, sum(m.t_hbm_ms for m in fused.members), delta=1e-15)
             self.assertEqual(fused.t_launch_ms, singles[0].t_launch_ms)  # counted once
             self.assertLessEqual(fused.t_layer_ms, sum(s.t_layer_ms for s in singles) + 1e-15)
-            self.assertGreaterEqual(fused.t_layer_ms, max(s.t_layer_ms for s in singles) - 1e-15)
+            self.assertGreaterEqual(fused.t_layer_ms, max(m.t_layer_ms for m in fused.members) - 1e-15)
             self.assertEqual(len(fused.members), 3)
             self.assertEqual(fused.flops, sum(s.flops for s in singles))
 
@@ -344,6 +352,89 @@ class TestFusedSupernode(unittest.TestCase):
         node.execution["sharding"] = {"per_rank": {"weights": 8, "compute": 8, "activations": 8}}
         r = self._model().cost_node(node)
         self.assertEqual(r.flops, 34_359_738_368 / 2)
+
+
+class TestFusedBoundaryBytes(unittest.TestCase):
+    """Regression for #4 review: intra-fusion intermediates must not hit HBM."""
+
+    EXPECTED_BYTES = 64 * 128 * 2 + 4 * 64 * 2 + 4 * 128 * 2  # w + x + z = 17,920
+    EXPECTED_T_HBM_MS = 17_920 / 8e12 * 1e3  # 2.176e-6 ms
+
+    def setUp(self):
+        self.model = RooflineCostModel(ClusterTopology.load(B300_CLUSTER), "B300", CostModelConfig())
+
+    def _chain(self):
+        norm = SimNode("norm", OpType.NORM, inputs=[_t("x", [4, 64])], outputs=[_t("y", [4, 64])])
+        mm = SimNode(
+            "mm",
+            OpType.GEMM,
+            inputs=[_t("y", [4, 64])],
+            weights=[_t("w", [64, 128])],
+            outputs=[_t("z", [4, 128])],
+        )
+        return norm, mm
+
+    def _check(self, node):
+        r = self.model.cost_node(node)
+        self.assertEqual(r.hbm_weight_bytes, 64 * 128 * 2)
+        self.assertEqual(r.hbm_weight_bytes + r.hbm_act_kv_bytes, self.EXPECTED_BYTES)
+        assert_rel(self, r.t_hbm_ms, self.EXPECTED_T_HBM_MS)
+        self.assertEqual(node_activation_bytes(node, {}), 4 * 64 * 2 + 4 * 128 * 2)
+        self.assertEqual(r.bound_type, "hbm")
+        self.assertEqual(r.t_layer_ms, r.t_hbm_ms)
+        return r
+
+    def test_hand_built_producer_consumer_chain(self):
+        r = self._check(_fused(list(self._chain())))
+        self.assertEqual(len(r.members), 2)
+
+    def test_nested_fusion(self):
+        norm, mm = self._chain()
+        inner = _fused([norm])
+        inner.node_id = "inner"
+        r = self._check(_fused([inner, mm]))
+        self.assertEqual([m.node_id for m in r.members], ["norm", "mm"])
+        inner2 = _fused([norm, mm])
+        inner2.node_id = "inner2"
+        self._check(_fused([inner2]))
+
+    def test_fuse_group_epilogue(self):
+        from roofsim.ir.simgraph import SimEdge, SimGraph
+        from roofsim.passes.fusion import fuse_group
+
+        mm = gemm(rows=256, node_id="mm")  # x -> y
+        act = SimNode("act", OpType.ACTIVATION, inputs=[_t("y", [256, 4096])],
+                      outputs=[_t("a", [256, 4096])])
+        add = SimNode("add", OpType.ELEMENTWISE, inputs=[_t("a", [256, 4096]), _t("res", [256, 4096])],
+                      outputs=[_t("o", [256, 4096])])
+        g = SimGraph(
+            graph_id="epi",
+            nodes=[mm, act, add],
+            edges=[SimEdge("mm", "act", tensor_name="y"), SimEdge("act", "add", tensor_name="a")],
+        )
+        fused = fuse_group(g, "epi_grp", ["mm", "act", "add"]).nodes[0]
+        self.assertEqual([t.name for t in fused.inputs], ["x", "res"])
+        self.assertEqual([t.name for t in fused.outputs], ["o"])
+        r = self.model.cost_node(fused)
+        act_bytes = 256 * 4096 * 2 * 3  # x, res, o
+        self.assertEqual(r.hbm_act_kv_bytes, act_bytes)
+        self.assertEqual(node_activation_bytes(fused, {}), act_bytes)
+        assert_rel(self, r.t_hbm_ms, (4096 * 4096 * 2 + act_bytes) / 8e12 * 1e3)
+
+    def test_declared_outputs_respected(self):
+        """An intermediate that also escapes the group (declared output) is billed once."""
+        norm, mm = self._chain()
+        node = _fused([norm, mm])
+        node.outputs = [_t("y", [4, 64]), _t("z", [4, 128])]
+        r = self.model.cost_node(node)
+        self.assertEqual(r.hbm_act_kv_bytes, 4 * 64 * 2 * 2 + 4 * 128 * 2)
+
+    def test_per_member_activation_sharding(self):
+        norm, mm = self._chain()
+        mm.execution["sharding"] = {"per_rank": {"weights": 2, "compute": 2, "activations": 2}}
+        r = self.model.cost_node(_fused([norm, mm]))
+        self.assertEqual(r.hbm_weight_bytes, 64 * 128 * 2 / 2)
+        self.assertEqual(r.hbm_act_kv_bytes, 4 * 64 * 2 + 4 * 128 * 2 / 2)
 
 
 class TestCalibratedMode(unittest.TestCase):
