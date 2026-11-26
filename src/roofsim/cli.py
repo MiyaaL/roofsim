@@ -1,6 +1,6 @@
 """RoofSim CLI entry point.
 
-Commands: ``info``, ``validate``, ``simulate``, ``sweep``, ``serve``.
+Commands: ``info``, ``validate``, ``simulate``, ``sweep``, ``des``, ``serve``.
 
 ``simulate`` / ``sweep`` exit codes: ``0`` ok, ``1`` simulation / validation
 error (invalid documents, ``simulate_step`` failure, or *every* sweep point
@@ -209,6 +209,70 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return _run_guarded(_sweep, args)
 
 
+def _parse_list(raw: str | None, cast: Any, flag: str) -> list[Any] | None:
+    if raw is None:
+        return None
+    try:
+        vals = [cast(v) for v in raw.split(",") if v.strip()]
+    except ValueError:
+        raise _CliError(EXIT_USAGE, f"bad {flag} {raw!r}") from None
+    if not vals or any(v <= 0 for v in vals):
+        raise _CliError(EXIT_USAGE, f"bad {flag} {raw!r}: expected positive values")
+    return vals
+
+
+def _des(args: argparse.Namespace) -> int:
+    from roofsim.des import build_from_documents, run_sweep
+    from roofsim.des.export import DES_EXPORTERS, render
+
+    fmts = [f.strip() for f in args.format.split(",") if f.strip()]
+    bad = [f for f in fmts if f not in DES_EXPORTERS]
+    if not fmts or bad:
+        raise _CliError(EXIT_USAGE, f"unknown --format {', '.join(bad) or args.format!r}; "
+                                    f"choose from {', '.join(DES_EXPORTERS)}")
+    fmts = list(dict.fromkeys(fmts))
+    files = [f for f in fmts if f != "table" or args.out]
+    if files and not args.out:
+        raise _CliError(EXIT_USAGE, f"--format {','.join(files)} requires --out DIR")
+    concurrency = _parse_list(args.concurrency, int, "--concurrency")
+    rates = _parse_list(args.rate, float, "--rate")
+    if concurrency and rates:
+        raise _CliError(EXIT_USAGE, "--concurrency and --rate are mutually exclusive")
+    if args.requests is not None and args.requests < 1:
+        raise _CliError(EXIT_USAGE, "--requests must be >= 1")
+    if args.duration is not None and not args.duration > 0:
+        raise _CliError(EXIT_USAGE, "--duration must be > 0")
+    if args.warmup < 0:
+        raise _CliError(EXIT_USAGE, "--warmup must be >= 0")
+    graph, topo, dep, wl = _load_inputs(args)
+    try:
+        config, oracle, spec = build_from_documents(
+            graph, topo, dep, wl, scenario=args.scenario, role=args.role, cost_mode=args.mode,
+            bucket_bits=None if args.bucket_bits < 0 else args.bucket_bits,
+            distribution=args.size_dist, jitter=args.size_jitter,
+        )
+    except LookupError as exc:
+        raise _CliError(EXIT_USAGE, str(exc).strip("'\"")) from exc
+    doc, runs = run_sweep(
+        config, oracle, spec, concurrencies=concurrency, rates=rates, requests=args.requests,
+        duration=args.duration, seed=args.seed, warmup=args.warmup,
+        record_trace="perfetto" in fmts,
+    )
+    if "table" in fmts:
+        print(render(doc), end="")
+    if files:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            fn, name = DES_EXPORTERS[f]
+            print(f"[out] {f}: {fn(doc, out / name, runs)}")
+    return EXIT_OK
+
+
+def _cmd_des(args: argparse.Namespace) -> int:
+    return _run_guarded(_des, args)
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     from roofsim.api import SERVER_EXTRA_HINT, server_available
 
@@ -269,6 +333,36 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Sweep axis: batch_size_per_gpu|context_len|new_input_len, "
                            "roles.<role>.<field>, fusions.<field>, or a graph symbol (repeatable)")
     p_sw.set_defaults(func=_cmd_sweep)
+
+    p_des = sub.add_parser("des", help="Request-level discrete-event simulation (TTFT / TPOT sweep, SLO)")
+    for flag, hlp in (("--graph", "SimGraph (.simgraph.json)"), ("--hardware", "cluster_hardware JSON"),
+                      ("--deployment", "deployment JSON"), ("--workload", "workload JSON")):
+        p_des.add_argument(flag, required=True, help=hlp)
+    p_des.add_argument("--scenario", default=None, help="Workload scenario (default: first)")
+    p_des.add_argument("--role", default=None, help="Pool role in colocated mode (default: first role)")
+    p_des.add_argument("--mode", choices=("roofline_ideal", "calibrated"), default=None,
+                       help="Cost-model mode (default: roofline_ideal)")
+    p_des.add_argument("--concurrency", default=None, metavar="C1,C2,...",
+                       help="Closed-loop client counts (default: scenario concurrency_list, else 1)")
+    p_des.add_argument("--rate", default=None, metavar="R1,R2,...",
+                       help="Open-loop Poisson arrival rates in req/s (instead of --concurrency)")
+    p_des.add_argument("--duration", type=float, default=None, metavar="S",
+                       help="Simulated horizon in seconds (no arrivals after it)")
+    p_des.add_argument("--requests", type=int, default=None, metavar="N",
+                       help="Requests issued per point (default: max(200, 10 x concurrency) "
+                            "when --duration is not given)")
+    p_des.add_argument("--seed", type=int, default=0, help="RNG seed (default: 0)")
+    p_des.add_argument("--warmup", type=int, default=0, metavar="N",
+                       help="Exclude the first N requests from the statistics")
+    p_des.add_argument("--size-dist", choices=("fixed", "uniform", "exponential"), default="fixed",
+                       help="Seeded request-size distribution around the scenario sizes")
+    p_des.add_argument("--size-jitter", type=float, default=0.0, metavar="F",
+                       help="Relative half-width of the uniform size distribution")
+    p_des.add_argument("--bucket-bits", type=int, default=6, metavar="K",
+                       help="Oracle memo grid: 2^K buckets per octave (<0 = exact, default 6)")
+    p_des.add_argument("--out", default=None, metavar="DIR", help="Output directory for file formats")
+    p_des.add_argument("--format", default="table", help="Comma list of table,json,csv,perfetto (default: table)")
+    p_des.set_defaults(func=_cmd_des)
 
     p_srv = sub.add_parser("serve", help="Serve the headless HTTP API (needs roofsim[server])")
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: loopback only)")

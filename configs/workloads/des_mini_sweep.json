@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.1",
+  "workload_id": "des-mini-concurrency-sweep",
+  "mode": "des_trace",
+  "scenarios": [
+    {
+      "name": "chat_2k_in_256_out",
+      "phase": "decode",
+      "context_len": 2048,
+      "new_input_len": 2048,
+      "output_len": 256,
+      "prefix_hit_rate": 0.25,
+      "concurrency_list": [
+        1,
+        8,
+        32,
+        128,
+        512
+      ],
+      "slo": {
+        "ttft_p90_s": 0.03,
+        "tpot_p50_ms": 0.1
+      }
+    }
+  ]
+}

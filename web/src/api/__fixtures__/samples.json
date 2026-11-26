@@ -38,9 +38,17 @@
     {
      "name": "pd_dep4_megamoe",
      "file": "pd_dep4_megamoe.json"
+    },
+    {
+     "name": "pd_hetero_b300_h200",
+     "file": "pd_hetero_b300_h200.json"
     }
    ],
    "workloads": [
+    {
+     "name": "des_mini_sweep",
+     "file": "des_mini_sweep.json"
+    },
     {
      "name": "sweep_prefill_decode",
      "file": "sweep_prefill_decode.json"
