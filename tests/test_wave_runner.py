@@ -29,6 +29,21 @@ import agent_runner  # noqa: E402
 import gh_ops  # noqa: E402
 import wave_runner  # noqa: E402
 
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+import _hermetic  # noqa: E402
+
+
+def setUpModule() -> None:  # noqa: N802 - unittest hook
+    # Never depend on the developer's gitignored agents.local.json or live tokens.
+    _hermetic.start()
+
+
+def tearDownModule() -> None:  # noqa: N802 - unittest hook
+    _hermetic.stop()
+
 
 # --------------------------------------------------------------------------- #
 # Fakes

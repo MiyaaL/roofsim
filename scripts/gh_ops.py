@@ -29,13 +29,21 @@ LABELS_FILE = REPO_ROOT / ".github" / "labels.json"
 LOCAL_AGENT_CONFIG = REPO_ROOT / "configs" / "agents" / "agents.local.json"
 
 
+def _local_agent_config_path() -> Path:
+    """Local config path, overridable via ``$ROOFSIM_AGENTS_LOCAL_CONFIG`` (hermetic tests)."""
+    env_val = os.environ.get("ROOFSIM_AGENTS_LOCAL_CONFIG", "").strip()
+    return Path(env_val).expanduser() if env_val else LOCAL_AGENT_CONFIG
+
+
 def _load_local_agent_cfg() -> dict[str, Any]:
-    if LOCAL_AGENT_CONFIG.exists():
+    path = _local_agent_config_path()
+    if path.exists():
         try:
-            return json.loads(LOCAL_AGENT_CONFIG.read_text(encoding="utf-8"))
+            return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return {}
     return {}
+
 STATUS_LABELS = [
     "status:todo",
     "status:ready-for-dev",
