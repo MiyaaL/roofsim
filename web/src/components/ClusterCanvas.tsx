@@ -28,6 +28,7 @@ import { rolesOnNode } from '../model/deployment';
 import { CLUSTER_NODE_KINDS, type ClusterNodeKind, type HardwareDoc } from '../model/types';
 import { Empty } from './common';
 import { useMeasured } from './useMeasured';
+import { InitialViewport, SelfLoopEdge, selfLoopExtent } from './flowExtras';
 
 const KIND_META: Record<string, { label: string; icon: string }> = {
   compute_node: { label: 'compute', icon: '▣' },
@@ -74,6 +75,8 @@ const ClusterNodeView = memo(function ClusterNodeView({ data, selected }: NodePr
 });
 
 const nodeTypes = { cluster: ClusterNodeView };
+/** `src === dst` links (e.g. a node's own RoCE fabric) are drawn as a labelled loop (issue #31). */
+const edgeTypes = { selfLoop: SelfLoopEdge };
 
 export function linkLabel(l: { fabric_type: string; bandwidth_gbps: number; latency_us: number; oversubscription?: number }): string {
   const os = l.oversubscription && l.oversubscription !== 1 ? ` · ${l.oversubscription}:1` : '';
@@ -94,6 +97,7 @@ export function clusterFlow(hw: HardwareDoc, deployment: Parameters<typeof roles
   });
   const edges: Edge[] = (hw.cluster_links ?? []).map((l) => ({
     id: l.id,
+    type: l.src === l.dst ? 'selfLoop' : undefined,
     source: l.src,
     target: l.dst,
     label: linkLabel(l),
@@ -116,6 +120,16 @@ export function ClusterCanvas() {
   const built = useMemo(() => (hw ? clusterFlow(hw, docs.deployment, sel) : { nodes: [], edges: [] }), [hw, docs.deployment, sel]);
   const { attach, record } = measured;
   const flow = useMemo(() => ({ nodes: attach(built.nodes), edges: built.edges }), [built, attach]);
+  // Self-loops are drawn right of their node: include them in the initial viewport.
+  const loopExtents = useCallback(
+    (nodes: Node[]) =>
+      built.edges.flatMap((e) => {
+        const n = e.type === 'selfLoop' ? nodes.find((m) => m.id === e.source) : undefined;
+        if (!n?.measured?.width || !n.measured.height) return [];
+        return [selfLoopExtent({ x: n.position.x, y: n.position.y, width: n.measured.width, height: n.measured.height }, String(e.label ?? ''))];
+      }),
+    [built.edges],
+  );
 
   const onNodesChange = useCallback(
     (changes: NodeChange[]) => {
@@ -186,15 +200,16 @@ export function ClusterCanvas() {
           nodes={flow.nodes}
           edges={flow.edges}
           nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onPaneClick={() => select1(null)}
-          fitView
           minZoom={0.2}
           deleteKeyCode={['Delete', 'Backspace']}
           proOptions={{ hideAttribution: true }}
         >
+          <InitialViewport fitKey={`cluster:${hw.cluster_id}`} extra={loopExtents} />
           <Background />
           <Controls />
         </ReactFlow>
