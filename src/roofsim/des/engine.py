@@ -95,6 +95,19 @@ class Level:
         return (self.area + self.v * max(0.0, t_end - self.t)) / t_end
 
 
+def _busy_within(done_s: float, span: tuple[float, float] | None, t_end: float) -> float:
+    """Busy time inside ``[0, t_end]``: completed spans plus the overlap of the active one.
+
+    Completed spans all ended at or before the simulation clock, which never
+    exceeds the reported horizon, so they lie entirely inside the window; a span
+    still running at the horizon only contributes ``[start, min(end, t_end)]``.
+    """
+    if span is None:
+        return done_s
+    start, dur = span
+    return done_s + max(0.0, min(dur, t_end - start))
+
+
 class Tracer:
     """Bounded list of ``(track, name, start_s, dur_s, args)`` spans."""
 
@@ -128,7 +141,8 @@ class ServerPool:
         self.start_attr = start_attr
         self._free = list(range(servers))
         self._queue: deque[tuple[Any, float, Callable[[Any], None]]] = deque()
-        self.busy_s = [0.0] * servers
+        self.busy_s = [0.0] * servers  # completed service time per server
+        self._active: list[tuple[float, float] | None] = [None] * servers
         self.qlen = Level()
         self.served = 0
         self.tracks: list[str] = []
@@ -153,13 +167,17 @@ class ServerPool:
         now = loop.now
         if self.start_attr is not None:
             setattr(item, self.start_attr, now)
-        self.busy_s[sid] += service_s
+        self._active[sid] = (now, service_s)
         self.served += 1
         if self.sim.record_trace:
             self.sim.tracer.span(self.tracks[sid], f"req {item.rid}", now, service_s, {"rid": item.rid})
         loop.schedule(now + service_s, self._finish, sid, item, done)
 
     def _finish(self, sid: int, item: Any, done: Callable[[Any], None]) -> None:
+        span = self._active[sid]
+        assert span is not None
+        self.busy_s[sid] += span[1]
+        self._active[sid] = None
         if self._queue:
             nxt = self._queue.popleft()
             self.qlen.set(self.sim.loop.now, len(self._queue))
@@ -169,11 +187,12 @@ class ServerPool:
         done(item)
 
     def stats(self, t_end: float) -> dict[str, Any]:
-        util = [b / t_end if t_end > 0 else 0.0 for b in self.busy_s]
+        busy = [_busy_within(b, a, t_end) for b, a in zip(self.busy_s, self._active, strict=True)]
+        util = [b / t_end if t_end > 0 else 0.0 for b in busy]
         return {
             "servers": self.servers,
             "served": self.served,
-            "busy_s": sum(self.busy_s),
+            "busy_s": sum(busy),
             "utilization": sum(util) / len(util),
             "mean_queue": self.qlen.mean(t_end),
             "max_queue": self.qlen.max,
@@ -192,7 +211,8 @@ class _Worker:
         self.role = pool.role
         self.cap = pool.max_running_requests or _INF
         self.busy = False
-        self.busy_s = 0.0
+        self.busy_s = 0.0  # completed step time
+        self._span: tuple[float, float] | None = None  # latest step (start, duration)
         self.steps = 0
         self.batch_sum = 0
         self.max_batch = 0
@@ -204,7 +224,10 @@ class _Worker:
     def _begin(self, batch: int, dur: float, name: str, args: dict[str, Any]) -> None:
         assert not self.busy, "worker started a step while busy"
         self.busy = True
-        self.busy_s += dur
+        if self._span is not None:
+            self.busy_s += self._span[1]
+        now = self.sim.loop.now
+        self._span = (now, dur)
         self.steps += 1
         self.batch_sum += batch
         if batch > self.max_batch:
@@ -213,9 +236,10 @@ class _Worker:
             self.sim.tracer.span(self.track, name, self.sim.loop.now, dur, args)
 
     def stats(self, t_end: float) -> dict[str, Any]:
+        busy = _busy_within(self.busy_s, self._span, t_end)
         return {
-            "busy_s": self.busy_s,
-            "utilization": self.busy_s / t_end if t_end > 0 else 0.0,
+            "busy_s": busy,
+            "utilization": busy / t_end if t_end > 0 else 0.0,
             "steps": self.steps,
             "mean_batch": self.batch_sum / self.steps if self.steps else 0.0,
             "max_batch": self.max_batch,

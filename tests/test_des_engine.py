@@ -337,5 +337,87 @@ class TestDeterminism(unittest.TestCase):
             self.assertNotEqual(json.dumps(a["runs"]), json.dumps(c["runs"]))
 
 
+# --------------------------------------------------------------------------- #
+class TestHorizonUtilization(unittest.TestCase):
+    """Busy time / utilisation are measured over ``[0, horizon]`` only: a step or
+    service still running at ``--duration`` contributes just its in-window part."""
+
+    @staticmethod
+    def _staged(duration):
+        # gateway 0.1 s -> tokenizer 0.1 s -> prefill 0.1 s -> decode steps of 1 s each.
+        cfg = pd_config(gateway=GatewayParams(10.0, 0.0), tokenizer=TokenizerParams(1, 1000.0))
+        syn = SyntheticOracle(prefill=Coeffs(per_token=1.0), decode=Coeffs(fixed=1000.0))
+        sim = Simulator(cfg, MemoOracle(syn, None), RequestSpec(context_len=100, output_len=3))
+        sim.run_closed_loop(1, max_requests=1, duration=duration)
+        return sim, run_metrics(sim)
+
+    def test_exact_truncated_busy_time(self):
+        # horizon -> expected in-window busy seconds per stage
+        cases = {
+            0.05: dict(gateway=0.05, tokenizer=0.0, prefill=0.0, decode=0.0),
+            0.15: dict(gateway=0.1, tokenizer=0.05, prefill=0.0, decode=0.0),
+            0.25: dict(gateway=0.1, tokenizer=0.1, prefill=0.05, decode=0.0),   # inside the prefill step
+            0.8: dict(gateway=0.1, tokenizer=0.1, prefill=0.1, decode=0.5),     # inside a decode step
+            1.75: dict(gateway=0.1, tokenizer=0.1, prefill=0.1, decode=1.45),   # inside the 2nd decode step
+        }
+        for h, exp in cases.items():
+            with self.subTest(horizon=h):
+                sim, m = self._staged(h)
+                self.assertEqual(m["horizon_s"], h)
+                st = m["stages"]
+                got = dict(gateway=st["gateway"]["busy_s"], tokenizer=st["tokenizer"]["busy_s"],
+                           prefill=st["prefill"]["per_worker"][0]["busy_s"],
+                           decode=st["decode"]["per_worker"][0]["busy_s"])
+                for k, v in exp.items():
+                    self.assertAlmostEqual(got[k], v, places=12, msg=k)
+                    self.assertAlmostEqual(st[k]["utilization"], v / h, places=12, msg=k)
+                    self.assertGreaterEqual(st[k]["utilization"], 0.0)
+                    self.assertLessEqual(st[k]["utilization"], 1.0)
+                self.assertEqual(m["requests"]["completed"] + m["requests"]["in_flight"], 1)
+                self.assertTrue(m["tokens"]["conserved"], m["tokens"])
+
+    def test_issue_reproduction(self):
+        # Agent D's probe: prefill 1 ms/token in chunks of 1, decode step 10 s, horizon 0.15 s.
+        syn = SyntheticOracle(prefill=Coeffs(per_ctx=1.0), decode=Coeffs(per_ctx=1000.0))
+        cfg = pd_config(chunk=1, p_cap=1)
+        sim = Simulator(cfg, MemoOracle(syn, None), RequestSpec(context_len=10, output_len=2))
+        sim.run_closed_loop(1, max_requests=1, duration=0.15)
+        m = run_metrics(sim)
+        dec = m["stages"]["decode"]
+        self.assertLessEqual(dec["utilization"], 1.0)
+        self.assertLessEqual(dec["per_worker"][0]["busy_s"], m["horizon_s"])
+        self.assertTrue(m["tokens"]["conserved"], m["tokens"])
+
+    def test_matches_trace_clipped_to_horizon(self):
+        """Every stage's busy time == sum of its trace spans intersected with [0, horizon]."""
+        spec = RequestSpec(context_len=2000, output_len=40, prefix_hit_rate=0.3, distribution="uniform", jitter=0.5)
+        for name, case in TestConservation.CASES.items():
+            for duration in (0.05, 0.2, 0.5, 1.0):
+                with self.subTest(case=name, duration=duration):
+                    sim = Simulator(case["cfg"](), MemoOracle(case["oracle"]()), spec, seed=5, record_trace=True)
+                    sim.run_open_loop(400.0, duration=duration)
+                    m = run_metrics(sim)
+                    h = m["horizon_s"]
+                    self.assertEqual(sim.tracer.dropped, 0)
+                    clipped: dict[str, float] = {}
+                    for track, _n, start, dur, _a in sim.tracer.spans:
+                        stage = track.split("[")[0]
+                        clipped[stage] = clipped.get(stage, 0.0) + max(0.0, min(start + dur, h) - start)
+                    st = m["stages"]
+                    got = {"gateway": st["gateway"]["busy_s"], "tokenizer": st["tokenizer"]["busy_s"]}
+                    if "kv_transfer" in st:
+                        got["kv"] = st["kv_transfer"]["busy_s"]
+                    for stage in ("prefill", "decode", "pool"):
+                        if stage in st:
+                            got[stage] = sum(w["busy_s"] for w in st[stage]["per_worker"])
+                    for stage, busy in got.items():
+                        self.assertAlmostEqual(busy, clipped.get(stage, 0.0), delta=1e-9 * max(1.0, busy), msg=stage)
+                    for stage, block in st.items():
+                        self.assertGreaterEqual(block["utilization"], 0.0, stage)
+                        self.assertLessEqual(block["utilization"], 1.0 + 1e-12, stage)
+                        for w in block.get("per_worker", []):
+                            self.assertLessEqual(w["utilization"], 1.0 + 1e-12, stage)
+
+
 if __name__ == "__main__":
     unittest.main()
