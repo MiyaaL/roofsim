@@ -99,8 +99,8 @@ def build_simgraph() -> SimGraph:
                 layer_group_id="vit_layer",
                 name="qkv_gemm",
                 inputs=[_tensor("vit_normed", ["M_vis", vis_h])],
-                weights=[_tensor("w_qkv", [vis_h, 3 * vis_h], "fp8")],
-                outputs=[_tensor("vit_qkv", ["M_vis", 3 * vis_h])],
+                weights=[_tensor("w_qkv", [vis_h, f"3 * {vis_h}"], "fp8")],
+                outputs=[_tensor("vit_qkv", ["M_vis", f"3 * {vis_h}"])],
                 compute_dtype="fp8",
             )
         )
@@ -110,7 +110,7 @@ def build_simgraph() -> SimGraph:
                 op_type=OpType.ATTENTION,
                 layer_group_id="vit_layer",
                 name="bidirectional_attention",
-                inputs=[_tensor("vit_qkv", ["M_vis", 3 * vis_h])],
+                inputs=[_tensor("vit_qkv", ["M_vis", f"3 * {vis_h}"])],
                 outputs=[_tensor("vit_attn_out", ["M_vis", vis_h])],
                 attributes={
                     "attention_kind": "mha",

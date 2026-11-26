@@ -50,18 +50,6 @@ def _gemm(nid, rows=1024, group=None, stream=None):
     )
 
 
-def _bindings_for(graph: SimGraph) -> dict[str, int]:
-    """BINDINGS plus any free identifier-free symbol a fixture declares (e.g. typos)."""
-    b = dict(BINDINGS)
-    for node in graph.nodes:
-        for t in node.inputs + node.weights + node.outputs:
-            for dim in t.shape:
-                if isinstance(dim, str) and dim.isidentifier() and dim not in b \
-                        and not isinstance(graph.symbolic_dims.get(dim), int):
-                    b[dim] = 8
-    return b
-
-
 def _close(a: float, b: float, rel: float = 1e-9) -> bool:
     return abs(a - b) <= rel * max(abs(a), abs(b), 1e-30)
 
@@ -129,7 +117,7 @@ class TestFoldedEqualsExpanded(unittest.TestCase):
     """Acceptance: folded evaluation == scheduling ``expand_layer_groups()``."""
 
     def _check(self, topo, graph, dep, role, phase, cfg=None):
-        b = _bindings_for(graph)
+        b = dict(BINDINGS)
         folded = simulate_step(graph, topo, dep, role, phase, b, cfg)
         ref = simulate_step(graph, topo, dep, role, phase, b, cfg, evaluation="expanded")
         self.assertEqual(ref.evaluation, "expanded")
@@ -320,7 +308,7 @@ class TestInvariantMatrix(unittest.TestCase):
                                 self._check(topo, chip, g, dep, role, phase)
 
     def _check(self, topo, chip, g, dep, role, phase):
-        b = _bindings_for(g)
+        b = dict(BINDINGS)
         base = simulate_step(g, topo, dep, role, phase, b)
         self._finite(base)
         more = simulate_step(g, topo, dep, role, phase, {**b, "M": b["M"] * 4, "M_vis": b["M_vis"] * 4})
@@ -357,7 +345,7 @@ class TestFusedMatrix(unittest.TestCase):
             for dname, dep in deployments().items():
                 d = with_preset(dep, "sglang_megamoe")
                 role = next(iter(d["roles"]))
-                r = simulate_step(g, topo, d, role, "prefill", _bindings_for(g))
+                r = simulate_step(g, topo, d, role, "prefill", dict(BINDINGS))
                 for o in r.op_results:
                     if not o.members:
                         continue
