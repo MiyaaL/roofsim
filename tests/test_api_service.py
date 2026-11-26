@@ -248,6 +248,100 @@ class TestGraphOps(unittest.TestCase):
         with self.assertRaises(ValueError):
             service.unfuse(g, "never_fused")
 
+    # -- apply ------------------------------------------------------------------ #
+    MOE_DEP = ROOT / "configs/deployments/pd_dep4_megamoe.json"
+
+    def _preset_ids(self, graph: dict) -> list[str]:
+        return [n["node_id"] for n in graph["nodes"] if n["op_type"] == "fused_supernode"]
+
+    def test_apply_equals_fuse_result(self):
+        g = load(graph_path())
+        a = service.fuse(g, self.GROUP)
+        b = service.fuse(a["graph"], {"group_id": "router", "member_node_ids": ["dec_moe_norm", "dec_moe_router"]},
+                         a["graph_patch"])
+        self.assertEqual(service.apply(g, b["graph_patch"])["graph"], b["graph"])
+        # a graph already returned by fuse is accepted too (patch groups are stripped first)
+        self.assertEqual(service.apply(b["graph"], b["graph_patch"])["graph"], b["graph"])
+        self.assertEqual(service.apply(b["graph"], a["graph_patch"])["graph"], a["graph"])
+        dep = load(self.MOE_DEP)
+        c = service.fuse(g, self.GROUP, deployment=dep)
+        self.assertEqual(service.apply(g, c["graph_patch"], deployment=dep)["graph"], c["graph"])
+
+    def test_apply_equals_lower_graph_fusion_stage(self):
+        g = load(graph_path())
+        dep = load(self.MOE_DEP)
+        for patch in (None, {"fusion_groups": [self.GROUP]}, {"unfuse": [self._preset_ids(
+                service.apply(g, None, deployment=dep)["graph"])[0]]}):
+            with self.subTest(patch=patch):
+                ref = FusionPass().run(SimGraph.from_dict(g), {"deployment": dep, "graph_patch": patch})
+                self.assertEqual(service.apply(g, patch, deployment=dep)["graph"], ref.to_dict())
+
+    def test_apply_empty_patch(self):
+        g = load(graph_path())
+        for patch in (None, {}, service.empty_patch()):
+            with self.subTest(patch=patch):
+                self.assertEqual(service.apply(g, patch)["graph"], g)
+        dep = load(self.MOE_DEP)
+        preset_only = service.apply(g, None, deployment=dep)["graph"]
+        self.assertEqual(preset_only, service.apply_patch(SimGraph.from_dict(g), {}, dep["fusions"]).to_dict())
+        self.assertTrue(self._preset_ids(preset_only))
+
+    def test_apply_unfuse_only_patch(self):
+        g = load(graph_path())
+        dep = load(self.MOE_DEP)
+        preset_id = self._preset_ids(service.apply(g, None, deployment=dep)["graph"])[0]
+        out = service.apply(g, {"unfuse": [preset_id]}, deployment=dep)["graph"]
+        self.assertNotIn(preset_id, {n["node_id"] for n in out["nodes"]})
+        self.assertEqual(out, g)  # only the preset fused something
+        with self.assertRaises(service.DeploymentRequiredError) as cm:
+            service.apply(g, {"unfuse": [preset_id]})
+        self.assertEqual(cm.exception.group_ids, [preset_id])
+        self.assertIn(preset_id, str(cm.exception))
+        self.assertIn("deployment", str(cm.exception))
+        self.assertIsInstance(cm.exception, DocumentError)
+
+    def test_deployment_required_for_fuse_and_unfuse(self):
+        g = load(graph_path())
+        dep = load(self.MOE_DEP)
+        preset_id = self._preset_ids(service.apply(g, None, deployment=dep)["graph"])[0]
+        with self.assertRaises(service.DeploymentRequiredError):
+            service.fuse(g, self.GROUP, {"unfuse": [preset_id]})
+        with self.assertRaises(service.DeploymentRequiredError):
+            service.unfuse(g, preset_id)
+        with self.assertRaises(service.DeploymentRequiredError):
+            service.unfuse(g, "qkv_attn", {"fusion_groups": [self.GROUP], "unfuse": [preset_id]})
+        # a supernode already present in the graph can be unfused without a preset
+        fused = service.apply(g, None, deployment=dep)["graph"]
+        self.assertEqual(service.unfuse(fused, preset_id)["graph"], g)
+        # with a deployment an unknown id is a plain domain error, not deployment_required
+        with self.assertRaises(ValueError) as cm:
+            service.apply(g, {"unfuse": ["ghost"]}, deployment=dep)
+        self.assertNotIsInstance(cm.exception, service.DeploymentRequiredError)
+
+    def test_apply_negative_cases(self):
+        g = load(graph_path())
+        cases = {
+            "unknown": ["nope"],
+            "cross_layer_group": ["embed", "dec_input_norm"],
+            "cycle": ["dec_qkv_proj", "dec_o_proj"],
+        }
+        for label, members in cases.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                service.apply(g, {"fusion_groups": [{"group_id": "x", "member_node_ids": members}]})
+        overlap = {"fusion_groups": [self.GROUP, {"group_id": "y", "member_node_ids": ["dec_gqa_attn", "dec_o_proj"]}]}
+        with self.assertRaises(ValueError):
+            service.apply(g, overlap)
+        with self.assertRaises(DocumentError):
+            service.apply(g, {"fusion_groups": "bad"})
+        bad_dep = load(self.MOE_DEP)
+        bad_dep["fusions"]["preset"] = "no_such_preset"
+        with self.assertRaises(ValueError):
+            service.apply(g, None, deployment=bad_dep)
+        path_dep = load(self.MOE_DEP)
+        path_dep["fusions"]["graph_patch_path"] = "/etc/passwd"
+        with self.assertRaises(DocumentError):
+            service.apply(g, None, deployment=path_dep)
+
     def test_expand(self):
         g = load(graph_path())
         out = service.expand(g)["graph"]

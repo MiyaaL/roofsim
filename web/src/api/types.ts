@@ -130,6 +130,13 @@ export interface UnfuseRequest {
   deployment?: DeploymentDoc | null;
 }
 
+/** `POST /graph/patch/apply`: the patch (+ deployment preset) applied to `graph`. */
+export interface ApplyRequest {
+  graph: GraphDoc;
+  graph_patch?: GraphPatchDoc | null;
+  deployment?: DeploymentDoc | null;
+}
+
 export interface SimulateRequest {
   graph: GraphDoc;
   hardware: HardwareDoc;

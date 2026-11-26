@@ -135,6 +135,65 @@ describe('studio store', () => {
     expect(calls.at(-1)!.body).toHaveProperty('deployment');
   });
 
+  it('patch preview is one /graph/patch/apply call with the whole patch (no deployment for pure groups)', async () => {
+    const { s, calls } = setup();
+    await s().loadDefaultSamples();
+    s().setDocument('graph_patch', F.apply.request.graph_patch as never);
+    await wait();
+    const applies = calls.filter((c) => c.path === '/api/v1/graph/patch/apply');
+    expect(applies).toHaveLength(1);
+    expect(calls.some((c) => c.path === '/api/v1/graph/patch/fuse')).toBe(false);
+    expect(Object.keys(applies[0]!.body as object).sort()).toEqual(['graph', 'graph_patch']);
+    expect((applies[0]!.body as { graph_patch: unknown }).graph_patch).toEqual(F.apply.request.graph_patch);
+    expect(s().fused[previewKey(s().docs())!]).toEqual(F.apply.body.graph);
+    expect(s().preview.status).toBe('idle');
+    // cached: a further edit-free refresh does not call the API again
+    await s().refreshPreview();
+    expect(calls.filter((c) => c.path === '/api/v1/graph/patch/apply')).toHaveLength(1);
+  });
+
+  it('an unfuse-only patch is previewed with the deployment (preset)', async () => {
+    const { s, calls } = setup();
+    await s().loadDefaultSamples();
+    s().setDocument('graph_patch', F.applyUnfusePreset.request.graph_patch as never);
+    await wait();
+    const apply = calls.filter((c) => c.path === '/api/v1/graph/patch/apply').at(-1)!;
+    expect(apply.body).toMatchObject({ graph_patch: { unfuse: ['dec_grouped_experts__megamoe'] }, deployment: F.sampleDeployment.body });
+    expect(s().fused[previewKey(s().docs())!]).toEqual(F.applyUnfusePreset.body.graph);
+    expect(s().preview).toMatchObject({ status: 'idle', error: null });
+    expect(s().toasts).toHaveLength(0);
+  });
+
+  it('an unfuse-only patch without a deployment surfaces deployment_required as a toast', async () => {
+    const { s, calls } = setup();
+    await s().loadDefaultSamples();
+    s().setDocument('deployment', null);
+    s().setDocument('graph_patch', F.applyDeploymentRequired.request.graph_patch as never);
+    await wait();
+    const apply = calls.filter((c) => c.path === '/api/v1/graph/patch/apply').at(-1)!;
+    expect('deployment' in (apply.body as object)).toBe(false);
+    const msg = F.applyDeploymentRequired.body.error.message;
+    expect(s().preview).toMatchObject({ status: 'error', error: msg });
+    expect(s().toasts.at(-1)).toMatchObject({ title: 'graph_patch preview', status: 400, type: 'deployment_required', details: { group_ids: ['dec_grouped_experts__megamoe'] } });
+    expect(s().fused).toEqual({});
+  });
+
+  it('reloading the graph keeps the patch and re-applies it through the API', async () => {
+    const { s, calls } = setup();
+    await s().loadDefaultSamples();
+    expect(await s().fuse({ group_id: 'qkv_attn', member_node_ids: ['dec_qkv_proj', 'dec_gqa_attn'], fusion_kind: 'compute_hbm' })).toBe(true);
+    expect(calls.some((c) => c.path === '/api/v1/graph/patch/apply')).toBe(false); // fuse response is cached
+    await s().loadSample('graph', 'mini_sparse_moe');
+    expect(s().fused).toEqual({});
+    await wait();
+    expect(calls.filter((c) => c.path === '/api/v1/graph/patch/apply')).toHaveLength(1);
+    expect(s().fused[previewKey(s().docs())!]).toEqual(F.apply.body.graph);
+    s().importDocument('graph', JSON.stringify(F.sampleGraph.body));
+    await wait();
+    expect(calls.filter((c) => c.path === '/api/v1/graph/patch/apply')).toHaveLength(2);
+    expect(s().preview.status).toBe('idle');
+  });
+
   it('runSimulation sends mode/scenario, picks the role row, and supersedes earlier runs', async () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => (release = r));

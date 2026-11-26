@@ -41,6 +41,20 @@ EXPORT_MEDIA_TYPES: dict[str, tuple[str, str]] = {
 CSV_TABLES = ("ops", "summary")
 
 
+class DeploymentRequiredError(DocumentError):
+    """``graph_patch.unfuse`` names groups that only a fusion preset can create."""
+
+    def __init__(self, group_ids: Sequence[str]) -> None:
+        self.group_ids = list(group_ids)
+        ids = ", ".join(repr(g) for g in self.group_ids)
+        super().__init__(
+            f"graph_patch.unfuse references fusion group(s) {ids} that are not supernodes of "
+            "the graph; unfuse entries name preset-created groups, so a deployment (fusion "
+            "preset in deployment.fusions) must be supplied",
+            {"group_ids": self.group_ids},
+        )
+
+
 class SweepTooLargeError(ValueError):
     def __init__(self, n_points: int, max_points: int) -> None:
         self.n_points = n_points
@@ -312,8 +326,8 @@ def _normalise_patch(patch: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def _strip_patch_groups(graph: SimGraph, group_ids: set[str]) -> SimGraph:
-    """Undo patch-created supernodes ``group_ids`` so ``graph`` may be a patched graph."""
+def _strip_patch_groups(graph: SimGraph, group_ids: set[str] | None) -> SimGraph:
+    """Undo patch-created supernodes ``group_ids`` (all when ``None``) so ``graph`` may be patched."""
     from roofsim.ir.simgraph import OpType
     from roofsim.passes.fusion import unfuse_group
 
@@ -321,7 +335,7 @@ def _strip_patch_groups(graph: SimGraph, group_ids: set[str]) -> SimGraph:
         live = [
             n for n in graph.nodes
             if n.op_type is OpType.FUSED_SUPERNODE
-            and n.node_id in group_ids
+            and (group_ids is None or n.node_id in group_ids)
             and n.attributes.get("fusion_source") == "graph_patch"
         ]
         if not live:
@@ -351,12 +365,27 @@ def _fusions_of(deployment: Any) -> dict[str, Any]:
 
 
 def _patched(
-    graph: Any, old_patch: Mapping[str, Any] | None, new_patch: dict[str, Any], deployment: Any
+    graph: Any,
+    old_patch: Mapping[str, Any] | None,
+    new_patch: dict[str, Any],
+    deployment: Any,
+    *,
+    strip_all: bool = False,
 ) -> dict[str, Any]:
+    from roofsim.ir.simgraph import OpType
+
     g = load_graph(graph)
-    ids = {str(x.get("group_id")) for x in (old_patch or {}).get("fusion_groups") or []}
-    ids |= {str(x.get("group_id")) for x in new_patch["fusion_groups"]}
+    ids: set[str] | None = None
+    if not strip_all:
+        ids = {str(x.get("group_id")) for x in (old_patch or {}).get("fusion_groups") or []}
+        ids |= {str(x.get("group_id")) for x in new_patch["fusion_groups"]}
     g = _strip_patch_groups(g, ids)
+    if deployment is None and new_patch["unfuse"]:
+        # Without a preset only supernodes already present in ``graph`` can be unfused.
+        live = {n.node_id for n in g.nodes if n.op_type is OpType.FUSED_SUPERNODE}
+        missing = [u for u in dict.fromkeys(new_patch["unfuse"]) if u not in live]
+        if missing:
+            raise DeploymentRequiredError(missing)
     out = apply_patch(g, new_patch, _fusions_of(deployment))
     return {"graph_patch": new_patch, "graph": out.to_dict()}
 
@@ -387,6 +416,19 @@ def unfuse(graph: Any, group_id: str, graph_patch: Any = None, *, deployment: An
     elif group_id not in patch["unfuse"]:
         patch["unfuse"].append(group_id)
     return _patched(graph, old, patch, deployment)
+
+
+def apply(graph: Any, graph_patch: Any = None, *, deployment: Any = None) -> dict[str, Any]:
+    """Apply ``graph_patch`` (and the deployment preset) to ``graph``; same path as fuse/unfuse.
+
+    ``graph`` may be the source graph or one returned by fuse/unfuse/apply: every
+    ``graph_patch``-created supernode is undone first, so the result only depends on
+    the source graph. An empty / ``None`` patch applies only the preset (``none``
+    without a deployment).
+    """
+    patch = _normalise_patch(check_patch(graph_patch))
+    check_patch(patch)
+    return {"graph": _patched(graph, None, patch, deployment, strip_all=True)["graph"]}
 
 
 # --------------------------------------------------------------------------- #
@@ -495,7 +537,9 @@ __all__ = [
     "CSV_TABLES",
     "DEFAULT_MAX_SWEEP_POINTS",
     "EXPORT_MEDIA_TYPES",
+    "DeploymentRequiredError",
     "SweepTooLargeError",
+    "apply",
     "apply_patch",
     "check_bindings",
     "empty_patch",

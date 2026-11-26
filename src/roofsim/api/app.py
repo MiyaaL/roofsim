@@ -89,6 +89,12 @@ class UnfuseBody(_Body):
     deployment: Document | None = None
 
 
+class ApplyBody(_Body):
+    graph: Document
+    graph_patch: Document | None = None
+    deployment: Document | None = None
+
+
 class ExpandBody(_Body):
     graph: Document
 
@@ -130,6 +136,8 @@ def _domain_error(exc: Exception) -> JSONResponse:
                       {"n_points": exc.n_points, "max_points": exc.max_points})
     if isinstance(exc, UnboundSymbolsError):
         return _error(400, "unbound_symbols", str(exc), {"symbols": exc.symbols})
+    if isinstance(exc, service.DeploymentRequiredError):
+        return _error(400, "deployment_required", str(exc), exc.details)
     if isinstance(exc, DocumentError):
         return _error(400, "invalid_document", str(exc), exc.details)
     if isinstance(exc, UsageError):
@@ -254,6 +262,11 @@ def build_router(catalogue: ResourceCatalogue, max_sweep_points: int) -> APIRout
                     deployment=body.deployment)
         return JSONResponse(service.json_safe(out))
 
+    @r.post("/graph/patch/apply", tags=["graph"])
+    def graph_apply(body: ApplyBody) -> JSONResponse:
+        out = _call(service.apply, body.graph, body.graph_patch, deployment=body.deployment)
+        return JSONResponse(service.json_safe(out))
+
     @r.post("/graph/expand", tags=["graph"])
     def graph_expand(body: ExpandBody) -> JSONResponse:
         return JSONResponse(service.json_safe(_call(service.expand, body.graph)))
@@ -369,6 +382,7 @@ def create_app(
 
 
 __all__ = [
+    "ApplyBody",
     "ExportBody",
     "FuseBody",
     "LowerBody",

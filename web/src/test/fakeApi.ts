@@ -39,6 +39,12 @@ export function defaultRoutes(): Record<string, Handler> {
     'POST /api/v1/graph/lower': () => F.lowerDecode,
     'POST /api/v1/graph/patch/fuse': () => F.fuse,
     'POST /api/v1/graph/patch/unfuse': () => F.unfuse,
+    // Replays the recorded apply responses: an unfuse-only patch needs the deployment (preset).
+    'POST /api/v1/graph/patch/apply': (b) => {
+      const { graph_patch, deployment } = b as { graph_patch?: { unfuse?: string[] }; deployment?: unknown };
+      if (!(graph_patch?.unfuse ?? []).length) return F.apply;
+      return deployment ? F.applyUnfusePreset : F.applyDeploymentRequired;
+    },
     'POST /api/v1/graph/expand': () => F.expand,
     'POST /api/v1/simulate': () => F.simulate,
     'POST /api/v1/sweep': () => F.sweep,

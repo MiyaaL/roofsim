@@ -33,6 +33,9 @@ import lowerDecode from '../api/__fixtures__/lower_decode.json';
 import fuse from '../api/__fixtures__/fuse.json';
 import unfuse from '../api/__fixtures__/unfuse.json';
 import fuseError from '../api/__fixtures__/fuse_error.json';
+import apply from '../api/__fixtures__/apply.json';
+import applyUnfusePreset from '../api/__fixtures__/apply_unfuse_preset.json';
+import applyDeploymentRequired from '../api/__fixtures__/apply_deployment_required.json';
 import expand from '../api/__fixtures__/expand.json';
 import simulate from '../api/__fixtures__/simulate.json';
 import sweep from '../api/__fixtures__/sweep.json';
@@ -67,6 +70,9 @@ const CHECKED = {
   fuse: fuse satisfies Recorded<PatchResult>,
   unfuse: unfuse satisfies Recorded<PatchResult>,
   fuseError: fuseError satisfies Recorded<Err>,
+  apply: apply satisfies Recorded<GraphResult>,
+  applyUnfusePreset: applyUnfusePreset satisfies Recorded<GraphResult>,
+  applyDeploymentRequired: applyDeploymentRequired satisfies Recorded<Err>,
   expand: expand satisfies Recorded<GraphResult>,
   simulate: simulate satisfies Recorded<SimulateResult>,
   sweep: sweep satisfies Recorded<SweepResult>,
@@ -93,6 +99,9 @@ export const F = {
   fuse: CHECKED.fuse as Recorded<PatchResult>,
   unfuse: CHECKED.unfuse as Recorded<PatchResult>,
   fuseError: CHECKED.fuseError as Recorded<Err>,
+  apply: CHECKED.apply as Recorded<GraphResult>,
+  applyUnfusePreset: CHECKED.applyUnfusePreset as Recorded<GraphResult>,
+  applyDeploymentRequired: CHECKED.applyDeploymentRequired as Recorded<Err>,
   expand: CHECKED.expand as Recorded<GraphResult>,
   simulate: CHECKED.simulate as Recorded<SimulateResult>,
   sweep: CHECKED.sweep as Recorded<SweepResult>,

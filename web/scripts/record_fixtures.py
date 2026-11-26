@@ -42,6 +42,9 @@ GROUP = {
     "fusion_kind": "compute_hbm",
 }
 
+# Supernode created by the ``sglang_megamoe`` preset of DEPLOYMENT on GRAPH.
+PRESET_GROUP = "dec_grouped_experts__megamoe"
+
 
 def _client() -> Any:
     from fastapi.testclient import TestClient
@@ -87,6 +90,17 @@ def record() -> dict[str, Any]:
     call("unfuse", "POST", "/graph/patch/unfuse",
          {"graph": fused["graph"], "graph_patch": fused["graph_patch"], "group_id": GROUP["group_id"]},
          keep_request=False)
+    call("apply", "POST", "/graph/patch/apply", {"graph": graph, "graph_patch": fused["graph_patch"]},
+         keep_request=False)
+    out["apply"]["request"]["graph_patch"] = fused["graph_patch"]
+    unfuse_preset = {"schema_version": fused["graph_patch"]["schema_version"], "fusion_groups": [],
+                     "unfuse": [PRESET_GROUP]}
+    call("apply_unfuse_preset", "POST", "/graph/patch/apply",
+         {"graph": graph, "graph_patch": unfuse_preset, "deployment": dep}, keep_request=False)
+    out["apply_unfuse_preset"]["request"]["graph_patch"] = unfuse_preset
+    call("apply_deployment_required", "POST", "/graph/patch/apply",
+         {"graph": graph, "graph_patch": unfuse_preset}, keep_request=False)
+    out["apply_deployment_required"]["request"]["graph_patch"] = unfuse_preset
     call("fuse_error", "POST", "/graph/patch/fuse",
          {"graph": graph, "group": {"group_id": "bad", "member_node_ids": ["no_such_node"]}},
          keep_request=False)

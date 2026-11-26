@@ -116,7 +116,7 @@ class TestMetaAndResources(unittest.TestCase):
         expected = {
             "/health", "/meta", "/schemas", "/schemas/{name}", "/samples", "/samples/{kind}/{name}",
             "/validate", "/hardware/routes", "/graph/lower", "/graph/patch/fuse",
-            "/graph/patch/unfuse", "/graph/expand", "/simulate", "/sweep", "/export/{fmt}",
+            "/graph/patch/unfuse", "/graph/patch/apply", "/graph/expand", "/simulate", "/sweep", "/export/{fmt}",
         }
         self.assertEqual(set(doc["paths"]), {API + p for p in expected})
         self.assertEqual(self.c.get("/api/docs").status_code, 200)
@@ -248,6 +248,80 @@ class TestGraphEndpoints(unittest.TestCase):
         assert_error(self, r, 422)
         r = self.c.post(f"{API}/graph/patch/unfuse", json={"graph": self.g, "group_id": "ghost"})
         assert_error(self, r, 400)
+
+    def _preset_id(self) -> str:
+        r = self.c.post(f"{API}/graph/patch/apply", json={"graph": self.g, "deployment": self.dep})
+        self.assertEqual(r.status_code, 200, r.text)
+        return next(n["node_id"] for n in r.json()["graph"]["nodes"] if n["op_type"] == "fused_supernode")
+
+    def test_apply_equals_fuse_and_fusion_stage(self):
+        from roofsim.ir.simgraph import SimGraph
+        from roofsim.passes.fusion import FusionPass
+
+        fused = self.c.post(f"{API}/graph/patch/fuse", json={"graph": self.g, "group": GROUP}).json()
+        r = self.c.post(f"{API}/graph/patch/apply", json={"graph": self.g, "graph_patch": fused["graph_patch"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(set(r.json()), {"graph"})
+        self.assertEqual(r.json()["graph"], fused["graph"])
+        for patch in (None, fused["graph_patch"]):
+            with self.subTest(patch=patch):
+                r = self.c.post(f"{API}/graph/patch/apply",
+                                json={"graph": self.g, "graph_patch": patch, "deployment": self.dep})
+                self.assertEqual(r.status_code, 200, r.text)
+                ref = FusionPass().run(SimGraph.from_dict(self.g), {"deployment": self.dep, "graph_patch": patch})
+                self.assertEqual(r.json()["graph"], ref.to_dict())
+
+    def test_apply_empty_patch(self):
+        for body in ({"graph": self.g}, {"graph": self.g, "graph_patch": None},
+                     {"graph": self.g, "graph_patch": {"fusion_groups": [], "unfuse": []}}):
+            with self.subTest(body=list(body)):
+                r = self.c.post(f"{API}/graph/patch/apply", json=body)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["graph"], self.g)
+
+    def test_apply_unfuse_only_patch_and_deployment_required(self):
+        pid = self._preset_id()
+        r = self.c.post(f"{API}/graph/patch/apply",
+                        json={"graph": self.g, "graph_patch": {"unfuse": [pid]}, "deployment": self.dep})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["graph"], self.g)
+        reqs = {
+            "apply": {"graph": self.g, "graph_patch": {"unfuse": [pid]}},
+            "fuse": {"graph": self.g, "graph_patch": {"unfuse": [pid]}, "group": GROUP},
+            "unfuse": {"graph": self.g, "group_id": pid},
+        }
+        for ep, body in reqs.items():
+            with self.subTest(endpoint=ep):
+                err = assert_error(self, self.c.post(f"{API}/graph/patch/{ep}", json=body), 400,
+                                   "deployment_required")
+                self.assertIn(pid, err["message"])
+                self.assertIn("deployment", err["message"])
+                self.assertEqual(err["details"], {"group_ids": [pid]})
+        r = self.c.post(f"{API}/graph/patch/unfuse", json={"graph": self.g, "group_id": pid, "deployment": self.dep})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["graph_patch"]["unfuse"], [pid])
+
+    def test_apply_errors(self):
+        def post(body):
+            return self.c.post(f"{API}/graph/patch/apply", json=body)
+
+        for members in (["nope"], ["embed", "dec_input_norm"], ["dec_qkv_proj", "dec_o_proj"]):
+            with self.subTest(members=members):
+                assert_error(self, post({"graph": self.g, "graph_patch": {
+                    "fusion_groups": [{"group_id": "x", "member_node_ids": members}]}}), 400)
+        overlap = [GROUP, {"group_id": "y", "member_node_ids": ["dec_gqa_attn", "dec_o_proj"]}]
+        assert_error(self, post({"graph": self.g, "graph_patch": {"fusion_groups": overlap}}), 400)
+        bad = copy.deepcopy(self.dep)
+        bad["fusions"]["preset"] = "no_such_preset"
+        assert_error(self, post({"graph": self.g, "deployment": bad}), 400)
+        bad = copy.deepcopy(self.dep)
+        bad["fusions"]["graph_patch_path"] = "/etc/passwd"
+        assert_error(self, post({"graph": self.g, "deployment": bad}), 400, "invalid_document")
+        assert_error(self, post({"graph": self.g, "graph_patch": {"unfuse": ["ghost"]}, "deployment": self.dep}),
+                     400, "domain_error")
+        assert_error(self, post({"graph_patch": {}}), 422, "request_validation")
+        assert_error(self, post({"graph": self.g, "group_id": "x"}), 422, "request_validation")
+        assert_error(self, post({"graph": [1]}), 422, "request_validation")
 
     def test_expand(self):
         r = self.c.post(f"{API}/graph/expand", json={"graph": self.g})

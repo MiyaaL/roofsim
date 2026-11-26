@@ -77,7 +77,7 @@ export interface StudioState {
   lowered: Async<GraphDoc>;
   /** API patch previews: `previewKey(...)` → fused graph (source graph + graph_patch + preset). */
   fused: Record<string, GraphDoc>;
-  preview: { status: 'idle' | 'loading' | 'error' | 'unavailable'; error: string | null; key: string | null };
+  preview: { status: 'idle' | 'loading' | 'error'; error: string | null; key: string | null };
   fuseBusy: boolean;
   simulation: SimulationState;
   toasts: Toast[];
@@ -131,9 +131,10 @@ export interface StudioDeps {
 }
 
 /**
- * The deployment is sent to fuse/unfuse only when the API needs its preset to
- * resolve `unfuse` entries (preset supernodes); otherwise the Source view shows
+ * The deployment is sent to fuse/unfuse/apply only when the API needs its preset
+ * to resolve `unfuse` entries (preset supernodes); otherwise the Source view shows
  * just the graph_patch groups and preset fusions appear in the Lowered view.
+ * Without a deployment such a request fails with the API's `deployment_required` 400.
  */
 export function needsPreset(patchAfter: { unfuse?: string[] } | null | undefined): boolean {
   return (patchAfter?.unfuse ?? []).length > 0;
@@ -289,8 +290,9 @@ export function createStudioStore(deps: StudioDeps = {}): StudioStore {
         if (!sk) return;
         try {
           const doc = await client.sample<Documents[typeof kind]>(sk, name);
-          get().setDocument(kind, doc);
+          // Drop graph-derived caches first so setDocument re-schedules the patch preview.
           if (kind === 'graph') set({ sel2: [], fused: {}, lowered: idle() });
+          get().setDocument(kind, doc);
           if (kind === 'hardware') set({ sel1: null });
         } catch (e) {
           reportError(`Cannot load sample ${sk}/${name}`, e);
@@ -322,8 +324,8 @@ export function createStudioStore(deps: StudioDeps = {}): StudioStore {
           reportError(`Import ${kind}`, new Error('expected a JSON object'));
           return;
         }
-        get().setDocument(kind, doc as Documents[typeof kind]);
         if (kind === 'graph') set({ sel2: [], fused: {} });
+        get().setDocument(kind, doc as Documents[typeof kind]);
       },
 
       exportDocument(kind) {
@@ -408,19 +410,11 @@ export function createStudioStore(deps: StudioDeps = {}): StudioStore {
         if (!key || !d.graph || isPatchEmpty(d.graph_patch) || get().fused[key]) return;
         if (get().preview.key === key && get().preview.status !== 'idle') return;
         const patch = normalisePatch(d.graph_patch);
-        const last = patch.fusion_groups[patch.fusion_groups.length - 1];
-        if (!last) {
-          // Only `unfuse` entries: there is no group to replay; the Lowered view shows the effect.
-          set({ preview: { status: 'unavailable', error: null, key } });
-          return;
-        }
         set({ preview: { status: 'loading', error: null, key } });
         try {
-          // Replaying the last group through /graph/patch/fuse returns the whole patch applied.
-          const res = await client.fuse({
+          const res = await client.apply({
             graph: d.graph,
-            graph_patch: { ...patch, fusion_groups: patch.fusion_groups.slice(0, -1) },
-            group: last,
+            graph_patch: patch,
             deployment: needsPreset(patch) ? d.deployment : null,
           });
           set((s) => ({ fused: { ...s.fused, [key]: res.graph }, preview: { status: 'idle', error: null, key } }));

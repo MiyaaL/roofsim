@@ -40,7 +40,7 @@ class WebApiFixturesTest(unittest.TestCase):
         got = {k: v["status"] for k, v in rec.record().items()}
         self.assertEqual(got.pop("error_404"), 404)
         self.assertEqual(got.pop("error_422"), 422)
-        for k in ("routes_error", "fuse_error", "error_400_unbound"):
+        for k in ("routes_error", "fuse_error", "error_400_unbound", "apply_deployment_required"):
             self.assertEqual(got.pop(k), 400, k)
         self.assertTrue(all(s == 200 for s in got.values()), got)
 

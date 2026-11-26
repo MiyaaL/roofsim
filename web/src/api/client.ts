@@ -6,6 +6,7 @@
  */
 import type {
   ApiErrorBody,
+  ApplyRequest,
   FuseRequest,
   GraphResult,
   Health,
@@ -120,6 +121,7 @@ export class RoofSimClient {
   lower(body: LowerRequest, o?: CallOptions) { return this.json<GraphResult>('POST', '/graph/lower', stripNull(body), o); }
   fuse(body: FuseRequest, o?: CallOptions) { return this.json<PatchResult>('POST', '/graph/patch/fuse', stripNull(body), o); }
   unfuse(body: UnfuseRequest, o?: CallOptions) { return this.json<PatchResult>('POST', '/graph/patch/unfuse', stripNull(body), o); }
+  apply(body: ApplyRequest, o?: CallOptions) { return this.json<GraphResult>('POST', '/graph/patch/apply', stripNull(body), o); }
   expand(graph: GraphDoc, o?: CallOptions) { return this.json<GraphResult>('POST', '/graph/expand', { graph }, o); }
   simulate(body: SimulateRequest, o?: CallOptions) { return this.json<SimulateResult>('POST', '/simulate', stripNull(body), o); }
   sweep(body: SweepRequest, o?: CallOptions) { return this.json<SweepResult>('POST', '/sweep', stripNull(body), o); }
