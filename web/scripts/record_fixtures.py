@@ -115,10 +115,19 @@ def record() -> dict[str, Any]:
 VERSIONED = ("health", "meta")
 
 
+# The 422 ``details`` are pydantic's error list, whose wording varies across pydantic
+# releases; only the contract part (type, message, failing locations) is compared.
+PYDANTIC_DETAILS = ("error_422",)
+
+
 def _comparable(name: str, text: str) -> Any:
     obj = json.loads(text)
-    if name in VERSIONED and isinstance(obj.get("body"), dict):
-        obj["body"].pop("version", None)
+    body = obj.get("body")
+    if name in VERSIONED and isinstance(body, dict):
+        body.pop("version", None)
+    if name in PYDANTIC_DETAILS and isinstance(body, dict) and isinstance(body.get("error"), dict):
+        err = body["error"]
+        err["details"] = sorted(tuple(d.get("loc", ())) for d in err.get("details") or [])
     return obj
 
 
