@@ -1,0 +1,55 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/v1/samples/deployments/pd_dep4_megamoe"
+ },
+ "status": 200,
+ "body": {
+  "schema_version": "0.1",
+  "deployment_id": "pd-4p4d-dep4-sglang",
+  "runtime": "sglang",
+  "mode": "pd_disaggregated",
+  "roles": {
+   "prefill": {
+    "node_bindings": [
+     "node-0:0-3"
+    ],
+    "tp": 1,
+    "dp": 4,
+    "ep": 4,
+    "pp": 1,
+    "cp": 1,
+    "chunk_size": 16384
+   },
+   "decode": {
+    "node_bindings": [
+     "node-0:4-7"
+    ],
+    "tp": 1,
+    "dp": 4,
+    "ep": 4,
+    "pp": 1,
+    "cp": 1,
+    "max_running_requests": 256
+   }
+  },
+  "fusions": {
+   "preset": "sglang_megamoe",
+   "enable_comm_sm_contention": false,
+   "enable_launch_floor": false,
+   "two_batch_overlap": false,
+   "graph_patch_path": null,
+   "custom_fusion_groups": []
+  },
+  "kv_cache": {
+   "dtype": "fp8_e4m3",
+   "bytes_per_token_override": null,
+   "p_radix_cache": true,
+   "d_radix_cache": false,
+   "pd_transfer": {
+    "fabric": "auto",
+    "layerwise_async": true
+   }
+  }
+ }
+}

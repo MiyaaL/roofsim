@@ -1,0 +1,59 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/simulate",
+  "body": {
+   "graph": {
+    "graph_id": "x"
+   }
+  }
+ },
+ "status": 422,
+ "body": {
+  "error": {
+   "type": "request_validation",
+   "message": "Malformed request body",
+   "details": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "hardware"
+     ],
+     "msg": "Field required",
+     "input": {
+      "graph": {
+       "graph_id": "x"
+      }
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "deployment"
+     ],
+     "msg": "Field required",
+     "input": {
+      "graph": {
+       "graph_id": "x"
+      }
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "workload"
+     ],
+     "msg": "Field required",
+     "input": {
+      "graph": {
+       "graph_id": "x"
+      }
+     }
+    }
+   ]
+  }
+ }
+}

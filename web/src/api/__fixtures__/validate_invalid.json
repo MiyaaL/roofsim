@@ -1,0 +1,21 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/validate",
+  "body": {
+   "kind": "deployment",
+   "document": {
+    "roles": {}
+   }
+  }
+ },
+ "status": 200,
+ "body": {
+  "kind": "unknown",
+  "valid": false,
+  "errors": [
+   "expected a deployment document, got unknown",
+   "Unrecognized RoofSim JSON document structure"
+  ]
+ }
+}

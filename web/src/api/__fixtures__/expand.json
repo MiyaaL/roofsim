@@ -1,0 +1,1377 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/graph/expand"
+ },
+ "status": 200,
+ "body": {
+  "graph": {
+   "schema_version": "0.1",
+   "graph_id": "mini_sparse_moe",
+   "model_name": "Mini Sparse MoE",
+   "source_frontend": "declarative_spec",
+   "symbolic_dims": {
+    "M": "M",
+    "B": "B",
+    "S_ctx": "S_ctx",
+    "H": 2048,
+    "QKV_DIM": 3072,
+    "V": 32000,
+    "N_ROUTED_EXPERTS": 8,
+    "TOP_K": 2,
+    "n_shared_experts": 1,
+    "ep_size": 8
+   },
+   "layer_groups": [],
+   "nodes": [
+    {
+     "node_id": "embed",
+     "op_type": "embedding",
+     "inputs": [
+      {
+       "name": "input_ids",
+       "shape": [
+        "M"
+       ],
+       "dtype": "int32"
+      }
+     ],
+     "weights": [
+      {
+       "name": "embed_weight",
+       "shape": [
+        "V",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {},
+     "execution": {},
+     "name": "token_embedding"
+    },
+    {
+     "node_id": "dec_input_norm__L0",
+     "op_type": "norm",
+     "inputs": [
+      {
+       "name": "hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "norm_weight",
+       "shape": [
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "normed",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "norm_kind": "rmsnorm"
+     },
+     "execution": {},
+     "name": "rms_norm"
+    },
+    {
+     "node_id": "dec_input_norm__L1",
+     "op_type": "norm",
+     "inputs": [
+      {
+       "name": "hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "norm_weight",
+       "shape": [
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "normed",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "norm_kind": "rmsnorm"
+     },
+     "execution": {},
+     "name": "rms_norm"
+    },
+    {
+     "node_id": "dec_qkv_proj__L0",
+     "op_type": "gemm",
+     "inputs": [
+      {
+       "name": "normed",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "w_qkv",
+       "shape": [
+        "H",
+        "QKV_DIM"
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "qkv",
+       "shape": [
+        "M",
+        "QKV_DIM"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {},
+     "execution": {},
+     "name": "qkv_gemm"
+    },
+    {
+     "node_id": "dec_qkv_proj__L1",
+     "op_type": "gemm",
+     "inputs": [
+      {
+       "name": "normed",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "w_qkv",
+       "shape": [
+        "H",
+        "QKV_DIM"
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "qkv",
+       "shape": [
+        "M",
+        "QKV_DIM"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {},
+     "execution": {},
+     "name": "qkv_gemm"
+    },
+    {
+     "node_id": "dec_gqa_attn__L0",
+     "op_type": "attention",
+     "inputs": [
+      {
+       "name": "qkv",
+       "shape": [
+        "M",
+        "QKV_DIM"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "attn_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "attention_kind": "gqa",
+      "num_q_heads": 16,
+      "num_kv_heads": 4,
+      "head_dim": 128
+     },
+     "execution": {},
+     "name": "gqa_attention"
+    },
+    {
+     "node_id": "dec_gqa_attn__L1",
+     "op_type": "attention",
+     "inputs": [
+      {
+       "name": "qkv",
+       "shape": [
+        "M",
+        "QKV_DIM"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "attn_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "attention_kind": "gqa",
+      "num_q_heads": 16,
+      "num_kv_heads": 4,
+      "head_dim": 128
+     },
+     "execution": {},
+     "name": "gqa_attention"
+    },
+    {
+     "node_id": "dec_o_proj__L0",
+     "op_type": "gemm",
+     "inputs": [
+      {
+       "name": "attn_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "w_o",
+       "shape": [
+        "H",
+        "H"
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "attn_proj",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {},
+     "execution": {},
+     "name": "o_proj_gemm"
+    },
+    {
+     "node_id": "dec_o_proj__L1",
+     "op_type": "gemm",
+     "inputs": [
+      {
+       "name": "attn_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "w_o",
+       "shape": [
+        "H",
+        "H"
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "attn_proj",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {},
+     "execution": {},
+     "name": "o_proj_gemm"
+    },
+    {
+     "node_id": "dec_residual_1__L0",
+     "op_type": "elementwise",
+     "inputs": [
+      {
+       "name": "hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "attn_proj",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "hidden_1",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "elementwise_kind": "add"
+     },
+     "execution": {},
+     "name": "residual_add"
+    },
+    {
+     "node_id": "dec_residual_1__L1",
+     "op_type": "elementwise",
+     "inputs": [
+      {
+       "name": "hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "attn_proj",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "hidden_1",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "elementwise_kind": "add"
+     },
+     "execution": {},
+     "name": "residual_add"
+    },
+    {
+     "node_id": "dec_moe_norm__L0",
+     "op_type": "norm",
+     "inputs": [
+      {
+       "name": "hidden_1",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "norm_weight",
+       "shape": [
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "norm_kind": "rmsnorm"
+     },
+     "execution": {},
+     "name": "rms_norm_moe"
+    },
+    {
+     "node_id": "dec_moe_norm__L1",
+     "op_type": "norm",
+     "inputs": [
+      {
+       "name": "hidden_1",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "norm_weight",
+       "shape": [
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "norm_kind": "rmsnorm"
+     },
+     "execution": {},
+     "name": "rms_norm_moe"
+    },
+    {
+     "node_id": "dec_moe_router__L0",
+     "op_type": "moe_router",
+     "inputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "router_weight",
+       "shape": [
+        "H",
+        "N_ROUTED_EXPERTS"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "routing_weights",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "expert_indices",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "int32"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "top_k": 2,
+      "n_routed_experts": 8,
+      "n_shared_experts": 1,
+      "routing_strategy": "softmax_topk"
+     },
+     "execution": {},
+     "name": "topk_router"
+    },
+    {
+     "node_id": "dec_moe_router__L1",
+     "op_type": "moe_router",
+     "inputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "router_weight",
+       "shape": [
+        "H",
+        "N_ROUTED_EXPERTS"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "routing_weights",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "expert_indices",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "int32"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "top_k": 2,
+      "n_routed_experts": 8,
+      "n_shared_experts": 1,
+      "routing_strategy": "softmax_topk"
+     },
+     "execution": {},
+     "name": "topk_router"
+    },
+    {
+     "node_id": "dec_ep_dispatch__L0",
+     "op_type": "collective",
+     "inputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "dispatched_tokens",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "collective_kind": "all_to_all",
+      "ep_size": 8,
+      "phase": "dispatch"
+     },
+     "execution": {},
+     "name": "ep_all_to_all_dispatch"
+    },
+    {
+     "node_id": "dec_ep_dispatch__L1",
+     "op_type": "collective",
+     "inputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "dispatched_tokens",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "collective_kind": "all_to_all",
+      "ep_size": 8,
+      "phase": "dispatch"
+     },
+     "execution": {},
+     "name": "ep_all_to_all_dispatch"
+    },
+    {
+     "node_id": "dec_grouped_experts__L0",
+     "op_type": "grouped_gemm",
+     "inputs": [
+      {
+       "name": "dispatched_tokens",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "expert_indices",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "int32"
+      },
+      {
+       "name": "routing_weights",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "expert_weights",
+       "shape": [
+        "N_ROUTED_EXPERTS",
+        "H",
+        5632
+       ],
+       "dtype": "fp4"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "routed_local",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp4",
+     "attributes": {
+      "n_routed_experts": 8,
+      "top_k": 2,
+      "grouped": "expert_parallel"
+     },
+     "execution": {},
+     "name": "routed_experts_grouped_gemm"
+    },
+    {
+     "node_id": "dec_grouped_experts__L1",
+     "op_type": "grouped_gemm",
+     "inputs": [
+      {
+       "name": "dispatched_tokens",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "expert_indices",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "int32"
+      },
+      {
+       "name": "routing_weights",
+       "shape": [
+        "M",
+        "TOP_K"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "expert_weights",
+       "shape": [
+        "N_ROUTED_EXPERTS",
+        "H",
+        5632
+       ],
+       "dtype": "fp4"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "routed_local",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp4",
+     "attributes": {
+      "n_routed_experts": 8,
+      "top_k": 2,
+      "grouped": "expert_parallel"
+     },
+     "execution": {},
+     "name": "routed_experts_grouped_gemm"
+    },
+    {
+     "node_id": "dec_ep_combine__L0",
+     "op_type": "collective",
+     "inputs": [
+      {
+       "name": "routed_local",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "routed_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "collective_kind": "all_to_all",
+      "ep_size": 8,
+      "phase": "combine"
+     },
+     "execution": {},
+     "name": "ep_all_to_all_combine"
+    },
+    {
+     "node_id": "dec_ep_combine__L1",
+     "op_type": "collective",
+     "inputs": [
+      {
+       "name": "routed_local",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "routed_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "collective_kind": "all_to_all",
+      "ep_size": 8,
+      "phase": "combine"
+     },
+     "execution": {},
+     "name": "ep_all_to_all_combine"
+    },
+    {
+     "node_id": "dec_shared_expert__L0",
+     "op_type": "gemm",
+     "inputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "shared_expert_weights",
+       "shape": [
+        "H",
+        11264
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "shared_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {
+      "n_shared_experts": 1
+     },
+     "execution": {},
+     "name": "shared_expert_gemm"
+    },
+    {
+     "node_id": "dec_shared_expert__L1",
+     "op_type": "gemm",
+     "inputs": [
+      {
+       "name": "moe_input",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "shared_expert_weights",
+       "shape": [
+        "H",
+        11264
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "shared_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {
+      "n_shared_experts": 1
+     },
+     "execution": {},
+     "name": "shared_expert_gemm"
+    },
+    {
+     "node_id": "dec_moe_combine__L0",
+     "op_type": "elementwise",
+     "inputs": [
+      {
+       "name": "routed_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "shared_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "moe_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "elementwise_kind": "add"
+     },
+     "execution": {},
+     "name": "moe_combine"
+    },
+    {
+     "node_id": "dec_moe_combine__L1",
+     "op_type": "elementwise",
+     "inputs": [
+      {
+       "name": "routed_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "shared_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "moe_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "elementwise_kind": "add"
+     },
+     "execution": {},
+     "name": "moe_combine"
+    },
+    {
+     "node_id": "dec_residual_2__L0",
+     "op_type": "elementwise",
+     "inputs": [
+      {
+       "name": "hidden_1",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "moe_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "block_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "elementwise_kind": "add"
+     },
+     "execution": {},
+     "name": "residual_add_moe"
+    },
+    {
+     "node_id": "dec_residual_2__L1",
+     "op_type": "elementwise",
+     "inputs": [
+      {
+       "name": "hidden_1",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "moe_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [],
+     "outputs": [
+      {
+       "name": "block_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "elementwise_kind": "add"
+     },
+     "execution": {},
+     "name": "residual_add_moe"
+    },
+    {
+     "node_id": "final_norm__L0",
+     "op_type": "norm",
+     "inputs": [
+      {
+       "name": "block_out",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "norm_weight",
+       "shape": [
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "final_hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "bf16",
+     "attributes": {
+      "norm_kind": "rmsnorm"
+     },
+     "execution": {},
+     "name": "final_rms_norm"
+    },
+    {
+     "node_id": "lm_head__L0",
+     "op_type": "lm_head",
+     "inputs": [
+      {
+       "name": "final_hidden",
+       "shape": [
+        "M",
+        "H"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "weights": [
+      {
+       "name": "w_lm_head",
+       "shape": [
+        "H",
+        "V"
+       ],
+       "dtype": "fp8"
+      }
+     ],
+     "outputs": [
+      {
+       "name": "logits",
+       "shape": [
+        "M",
+        "V"
+       ],
+       "dtype": "bf16"
+      }
+     ],
+     "compute_dtype": "fp8",
+     "attributes": {},
+     "execution": {},
+     "name": "lm_head"
+    }
+   ],
+   "edges": [
+    {
+     "src": "embed",
+     "dst": "dec_input_norm__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "hidden"
+    },
+    {
+     "src": "dec_input_norm__L0",
+     "dst": "dec_qkv_proj__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "normed"
+    },
+    {
+     "src": "dec_input_norm__L1",
+     "dst": "dec_qkv_proj__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "normed"
+    },
+    {
+     "src": "dec_qkv_proj__L0",
+     "dst": "dec_gqa_attn__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "qkv"
+    },
+    {
+     "src": "dec_qkv_proj__L1",
+     "dst": "dec_gqa_attn__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "qkv"
+    },
+    {
+     "src": "dec_gqa_attn__L0",
+     "dst": "dec_o_proj__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "attn_out"
+    },
+    {
+     "src": "dec_gqa_attn__L1",
+     "dst": "dec_o_proj__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "attn_out"
+    },
+    {
+     "src": "dec_o_proj__L0",
+     "dst": "dec_residual_1__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "attn_proj"
+    },
+    {
+     "src": "dec_o_proj__L1",
+     "dst": "dec_residual_1__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "attn_proj"
+    },
+    {
+     "src": "dec_residual_1__L0",
+     "dst": "dec_moe_norm__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "hidden_1"
+    },
+    {
+     "src": "dec_residual_1__L1",
+     "dst": "dec_moe_norm__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "hidden_1"
+    },
+    {
+     "src": "dec_moe_norm__L0",
+     "dst": "dec_moe_router__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_input"
+    },
+    {
+     "src": "dec_moe_norm__L1",
+     "dst": "dec_moe_router__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_input"
+    },
+    {
+     "src": "dec_moe_norm__L0",
+     "dst": "dec_ep_dispatch__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_input"
+    },
+    {
+     "src": "dec_moe_norm__L1",
+     "dst": "dec_ep_dispatch__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_input"
+    },
+    {
+     "src": "dec_ep_dispatch__L0",
+     "dst": "dec_grouped_experts__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "dispatched_tokens"
+    },
+    {
+     "src": "dec_ep_dispatch__L1",
+     "dst": "dec_grouped_experts__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "dispatched_tokens"
+    },
+    {
+     "src": "dec_moe_norm__L0",
+     "dst": "dec_shared_expert__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_input"
+    },
+    {
+     "src": "dec_moe_norm__L1",
+     "dst": "dec_shared_expert__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_input"
+    },
+    {
+     "src": "dec_moe_router__L0",
+     "dst": "dec_grouped_experts__L0",
+     "edge_kind": "control"
+    },
+    {
+     "src": "dec_moe_router__L1",
+     "dst": "dec_grouped_experts__L1",
+     "edge_kind": "control"
+    },
+    {
+     "src": "dec_grouped_experts__L0",
+     "dst": "dec_ep_combine__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "routed_local"
+    },
+    {
+     "src": "dec_grouped_experts__L1",
+     "dst": "dec_ep_combine__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "routed_local"
+    },
+    {
+     "src": "dec_ep_combine__L0",
+     "dst": "dec_moe_combine__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "routed_out"
+    },
+    {
+     "src": "dec_ep_combine__L1",
+     "dst": "dec_moe_combine__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "routed_out"
+    },
+    {
+     "src": "dec_shared_expert__L0",
+     "dst": "dec_moe_combine__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "shared_out"
+    },
+    {
+     "src": "dec_shared_expert__L1",
+     "dst": "dec_moe_combine__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "shared_out"
+    },
+    {
+     "src": "dec_moe_combine__L0",
+     "dst": "dec_residual_2__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_out"
+    },
+    {
+     "src": "dec_moe_combine__L1",
+     "dst": "dec_residual_2__L1",
+     "edge_kind": "tensor",
+     "tensor_name": "moe_out"
+    },
+    {
+     "src": "dec_residual_2__L1",
+     "dst": "final_norm__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "block_out"
+    },
+    {
+     "src": "final_norm__L0",
+     "dst": "lm_head__L0",
+     "edge_kind": "tensor",
+     "tensor_name": "final_hidden"
+    },
+    {
+     "src": "dec_residual_2__L0",
+     "dst": "dec_input_norm__L1",
+     "edge_kind": "tensor"
+    }
+   ]
+  }
+ }
+}

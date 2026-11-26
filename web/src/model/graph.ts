@@ -1,0 +1,242 @@
+/**
+ * Pure helpers for the `simgraph` document (Canvas 2): the folded view model,
+ * node moves / group collapse edits, and supernode introspection.
+ *
+ * Nothing here fuses, lowers or costs a graph — those results come from the API.
+ */
+import type { GraphDoc, GraphEdge, GraphNode, LayerGroup, UiLayout } from './types';
+import { layeredLayout, type XY } from './layout';
+import { isObject } from './util';
+
+export const NODE_W = 190;
+export const NODE_H = 56;
+const GROUP_PAD = 28;
+const GROUP_HEADER = 30;
+
+export interface ViewNode {
+  id: string;
+  node: GraphNode;
+  /** Absolute canvas position. */
+  position: XY;
+  groupId: string | null;
+}
+
+export interface ViewGroup {
+  id: string;
+  group: LayerGroup;
+  repeat: number;
+  collapsed: boolean;
+  memberIds: string[];
+  /** Absolute top-left of the group box (the collapsed card keeps the same anchor). */
+  position: XY;
+  width: number;
+  height: number;
+}
+
+export interface ViewEdge {
+  id: string;
+  source: string;
+  target: string;
+  label?: string;
+  kind?: string;
+}
+
+export interface FoldedView {
+  nodes: ViewNode[];
+  groups: ViewGroup[];
+  edges: ViewEdge[];
+}
+
+function hasXY(ui: UiLayout | undefined): ui is UiLayout & XY {
+  return !!ui && typeof ui.x === 'number' && typeof ui.y === 'number';
+}
+
+export function findGraphNode(g: GraphDoc, id: string): GraphNode | undefined {
+  return g.nodes.find((n) => n.node_id === id);
+}
+
+/** Absolute position of every node: `ui_layout` when set, else layered auto-layout. */
+export function graphPositions(g: GraphDoc): Map<string, XY> {
+  return memo(posCache, g, () => {
+    const ids = g.nodes.map((n) => n.node_id);
+    const auto = layeredLayout(ids, g.edges, { rankGap: 96, nodeGap: NODE_W + 40, direction: 'TB', origin: { x: 60, y: 60 } });
+    const out = new Map<string, XY>();
+    for (const n of g.nodes) out.set(n.node_id, hasXY(n.ui_layout) ? { x: n.ui_layout.x, y: n.ui_layout.y } : auto.get(n.node_id)!);
+    return out;
+  });
+}
+
+const posCache = new WeakMap<GraphDoc, Map<string, XY>>();
+const keyCache = new WeakMap<GraphDoc, string>();
+
+function memo<V>(cache: WeakMap<GraphDoc, V>, g: GraphDoc, make: () => V): V {
+  let v = cache.get(g);
+  if (v === undefined) {
+    v = make();
+    cache.set(g, v);
+  }
+  return v;
+}
+
+/**
+ * Structural identity of a graph: the whole document minus every `ui_layout`.
+ * Moving or collapsing nodes does not change it, so API-derived views
+ * (patch preview, lowered graph) are not refetched on layout edits.
+ */
+export function structureKey(g: GraphDoc): string {
+  return memo(keyCache, g, () =>
+    JSON.stringify(g, (k, v) => (k === 'ui_layout' ? undefined : v)),
+  );
+}
+
+/**
+ * Positions for the nodes of `view` (the source graph, an API patch preview or
+ * a lowered graph), anchored on the editable `doc` graph so that layout edits
+ * persist in the document:
+ *  - nodes present in `doc` use their `doc` position;
+ *  - fused supernodes use their top-most member's position;
+ *  - other API-created nodes (e.g. kv_transfer) go on a row below the graph.
+ */
+export function resolvePositions(view: GraphDoc, doc: GraphDoc): Map<string, XY> {
+  const docPos = graphPositions(doc);
+  if (view === doc) return docPos;
+  const out = new Map<string, XY>();
+  const extras: string[] = [];
+  for (const n of view.nodes) {
+    const p = docPos.get(n.node_id);
+    if (p) {
+      out.set(n.node_id, p);
+      continue;
+    }
+    const memberPos = supernodeMembers(n)
+      .map((m) => docPos.get(m.node_id))
+      .filter((q): q is XY => !!q)
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+    if (memberPos.length) out.set(n.node_id, memberPos[0]!);
+    else extras.push(n.node_id);
+  }
+  const all = [...docPos.values()];
+  const baseY = (all.length ? Math.max(...all.map((p) => p.y)) : 0) + NODE_H + 90;
+  const baseX = all.length ? Math.min(...all.map((p) => p.x)) : 60;
+  extras.forEach((id, i) => out.set(id, { x: baseX + i * (NODE_W + 40), y: baseY }));
+  return out;
+}
+
+/**
+ * Fold the graph by `layer_groups`: one container per group (with its
+ * `repeat`), nodes positioned inside. A collapsed group (`ui_layout.collapsed`)
+ * becomes a single card and edges into/out of its members are re-targeted to it.
+ * Group collapse state is read from `layoutSource` (the editable document).
+ */
+export function foldedView(g: GraphDoc, pos: Map<string, XY> = graphPositions(g), layoutSource: GraphDoc = g): FoldedView {
+  const groupOf = new Map<string, string | null>();
+  const known = new Set(g.layer_groups.map((lg) => lg.group_id));
+  const docGroups = new Map(layoutSource.layer_groups.map((lg) => [lg.group_id, lg]));
+  for (const n of g.nodes) {
+    const gid = n.layer_group_id ?? null;
+    groupOf.set(n.node_id, gid && known.has(gid) ? gid : null);
+  }
+  const groups: ViewGroup[] = [];
+  const collapsedIds = new Set<string>();
+  for (const lg of g.layer_groups) {
+    const memberIds = g.nodes.filter((n) => groupOf.get(n.node_id) === lg.group_id).map((n) => n.node_id);
+    if (!memberIds.length) continue;
+    const pts = memberIds.map((id) => pos.get(id) ?? { x: 0, y: 0 });
+    const minX = Math.min(...pts.map((p) => p.x)) - GROUP_PAD;
+    const minY = Math.min(...pts.map((p) => p.y)) - GROUP_PAD - GROUP_HEADER;
+    const maxX = Math.max(...pts.map((p) => p.x)) + NODE_W + GROUP_PAD;
+    const maxY = Math.max(...pts.map((p) => p.y)) + NODE_H + GROUP_PAD;
+    const ui = docGroups.get(lg.group_id)?.ui_layout ?? lg.ui_layout;
+    const collapsed = ui?.collapsed === true;
+    if (collapsed) collapsedIds.add(lg.group_id);
+    groups.push({
+      id: lg.group_id,
+      group: lg,
+      repeat: typeof lg.repeat === 'number' ? lg.repeat : 1,
+      collapsed,
+      memberIds,
+      position: { x: minX, y: minY },
+      width: collapsed ? NODE_W + 40 : maxX - minX,
+      height: collapsed ? NODE_H + 24 : maxY - minY,
+    });
+  }
+  const visible = (id: string): string => {
+    const gid = groupOf.get(id);
+    return gid && collapsedIds.has(gid) ? `group:${gid}` : id;
+  };
+  const nodes: ViewNode[] = g.nodes
+    .filter((n) => !collapsedIds.has(groupOf.get(n.node_id) ?? ''))
+    .map((n) => ({ id: n.node_id, node: n, position: pos.get(n.node_id) ?? { x: 0, y: 0 }, groupId: groupOf.get(n.node_id) ?? null }));
+  const seen = new Set<string>();
+  const edges: ViewEdge[] = [];
+  g.edges.forEach((e: GraphEdge, i) => {
+    if (!groupOf.has(e.src) || !groupOf.has(e.dst)) return;
+    const source = visible(e.src);
+    const target = visible(e.dst);
+    if (source === target) return; // internal edge of a collapsed group
+    const key = `${source}->${target}`;
+    if (source !== e.src || target !== e.dst) {
+      if (seen.has(key)) return;
+      seen.add(key);
+    }
+    edges.push({ id: `e${i}:${e.src}->${e.dst}`, source, target, label: e.tensor_name, kind: e.edge_kind });
+  });
+  return { nodes, groups, edges };
+}
+
+/** Persist a node position (absolute) in `ui_layout`. */
+export function moveGraphNode(g: GraphDoc, id: string, p: XY): GraphDoc {
+  return {
+    ...g,
+    nodes: g.nodes.map((n) => (n.node_id === id ? { ...n, ui_layout: { ...(n.ui_layout ?? {}), x: p.x, y: p.y } } : n)),
+  };
+}
+
+/** Persist the positions of many nodes at once (e.g. "pin auto-layout"). */
+export function moveGraphNodes(g: GraphDoc, positions: ReadonlyMap<string, XY>): GraphDoc {
+  return {
+    ...g,
+    nodes: g.nodes.map((n) => {
+      const p = positions.get(n.node_id);
+      return p ? { ...n, ui_layout: { ...(n.ui_layout ?? {}), x: p.x, y: p.y } } : n;
+    }),
+  };
+}
+
+export function setGroupCollapsed(g: GraphDoc, groupId: string, collapsed: boolean): GraphDoc {
+  if (!g.layer_groups.some((lg) => lg.group_id === groupId)) return g;
+  return {
+    ...g,
+    layer_groups: g.layer_groups.map((lg) =>
+      lg.group_id === groupId ? { ...lg, ui_layout: { ...(lg.ui_layout ?? {}), collapsed } } : lg,
+    ),
+  };
+}
+
+export function isSupernode(n: GraphNode): boolean {
+  return n.op_type === 'fused_supernode';
+}
+
+/** Member nodes recorded by the FusionPass in a supernode's `attributes.members`. */
+export function supernodeMembers(n: GraphNode): GraphNode[] {
+  const m = n.attributes?.members;
+  return Array.isArray(m) ? (m.filter((x) => isObject(x) && typeof x.node_id === 'string') as GraphNode[]) : [];
+}
+
+export function fusionSource(n: GraphNode): string | undefined {
+  const s = n.attributes?.fusion_source;
+  return typeof s === 'string' ? s : undefined;
+}
+
+export function sharding(n: GraphNode): Record<string, unknown> | undefined {
+  const s = n.execution?.sharding;
+  return isObject(s) ? s : undefined;
+}
+
+/** Suggest a fusion group id from member ids (deterministic, unique among `taken`). */
+export function suggestGroupId(memberIds: readonly string[], taken: Iterable<string>): string {
+  const base = `fuse_${memberIds.map((id) => id.replace(/^dec_/, '')).slice(0, 3).join('_')}`.slice(0, 48);
+  const set = new Set(taken);
+  if (!set.has(base)) return base;
+  for (let i = 2; ; i += 1) if (!set.has(`${base}_${i}`)) return `${base}_${i}`;
+}

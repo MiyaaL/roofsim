@@ -1,0 +1,12 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/validate"
+ },
+ "status": 200,
+ "body": {
+  "kind": "deployment",
+  "valid": true,
+  "errors": []
+ }
+}

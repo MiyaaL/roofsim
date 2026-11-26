@@ -1,0 +1,13 @@
+{
+ "request": {
+  "method": "POST",
+  "path": "/api/v1/hardware/routes"
+ },
+ "status": 400,
+ "body": {
+  "error": {
+   "type": "domain_error",
+   "message": "Unknown cluster node 'node-9'"
+  }
+ }
+}
