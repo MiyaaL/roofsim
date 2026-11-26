@@ -32,4 +32,10 @@ jobs:
           roofsim validate \
             configs/hardware/cluster_b300_single_node.json \
             configs/deployments/pd_dep4_megamoe.json \
-            configs/workloads/sweep_prefill_decode.json
+            configs/workloads/sweep_prefill_decode.json \
+            configs/graphs/*.simgraph.json
+          roofsim simulate \
+            --graph configs/graphs/mini_sparse_moe.simgraph.json \
+            --hardware configs/hardware/cluster_b300_single_node.json \
+            --deployment configs/deployments/pd_dep4_megamoe.json \
+            --workload configs/workloads/sweep_prefill_decode.json
