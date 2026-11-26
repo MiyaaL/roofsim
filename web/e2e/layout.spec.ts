@@ -1,0 +1,177 @@
+/**
+ * Studio layout geometry in a real browser (issue #29). jsdom performs no
+ * layout, so these assertions can only be made here.
+ *
+ * Set ROOFSIM_E2E_SHOTS=<dir> to also save a screenshot of every tab.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { graphGeometry, graphViolations, inspectorGeometry, loadGraphSample, openStudio, openTab, panelGeometry, run, trackErrors, waitForGraph } from './studio';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+/** Every bundled sample graph (the same directory `/api/v1/samples` lists). */
+const SAMPLE_GRAPHS = fs
+  .readdirSync(path.resolve(here, '../../configs/graphs'))
+  .filter((f) => f.endsWith('.simgraph.json'))
+  .map((f) => f.replace(/\.simgraph\.json$/, ''))
+  .sort();
+
+const TABS = [
+  { name: /Canvas 1/, panel: 'tabpanel-cluster', canvas: true },
+  { name: /Canvas 2/, panel: 'tabpanel-graph', canvas: true },
+  { name: /Inspector/, panel: 'tabpanel-inspector', canvas: false },
+] as const;
+
+async function shot(page: Page, info: TestInfo, name: string): Promise<void> {
+  const dir = process.env.ROOFSIM_E2E_SHOTS;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  await page.screenshot({ path: path.join(dir, `${info.project.name}-${name}.png`) });
+}
+
+let errors: string[] = [];
+test.beforeEach(({ page }) => {
+  errors = trackErrors(page);
+});
+test.afterEach(async ({ page }) => {
+  expect(errors, 'console / page errors').toEqual([]);
+  await expect(page.getByTestId('toast'), 'API error toasts').toHaveCount(0);
+});
+
+test('sample list matches the bundled graphs', async ({ request }) => {
+  const res = await request.get('/api/v1/samples');
+  const body = (await res.json()) as { samples: { graphs: { name: string }[] } };
+  expect(body.samples.graphs.map((g) => g.name).sort()).toEqual(SAMPLE_GRAPHS);
+});
+
+test('only the active tab panel is laid out; canvas tabs never scroll', async ({ page }, info) => {
+  await openStudio(page);
+  await run(page);
+  for (const tab of TABS) {
+    await openTab(page, tab.name);
+    if (tab.panel === 'tabpanel-graph') await waitForGraph(page);
+    const g = await panelGeometry(page);
+    for (const p of g.panels) {
+      if (p.id === tab.panel) {
+        expect(p.hidden).toBe(false);
+        expect(Math.abs(p.top - g.tabsBottom), `${p.id} starts right under the tab bar`).toBeLessThanOrEqual(1);
+        expect(p.height).toBeGreaterThan(200);
+      } else {
+        expect(p.hidden).toBe(true);
+        expect({ id: p.id, width: p.width, height: p.height }).toEqual({ id: p.id, width: 0, height: 0 });
+      }
+    }
+    // The Inspector scrolls inside its own panel, so `.main` never scrolls on any tab.
+    expect(g.main.scrollHeight, `.main scrollHeight on ${tab.panel}`).toBe(g.main.clientHeight);
+    await shot(page, info, `tab-${tab.panel}`);
+  }
+});
+
+for (const sample of SAMPLE_GRAPHS) {
+  test(`Canvas 2 has no overlaps — ${sample}`, async ({ page }, info) => {
+    await openStudio(page);
+    await loadGraphSample(page, sample);
+    await run(page);
+    await openTab(page, /Canvas 2/);
+
+    // Source view.
+    await waitForGraph(page);
+    let geo = await graphGeometry(page);
+    expect(geo.ops.length).toBeGreaterThan(3);
+    expect(geo.groups.length).toBeGreaterThan(0);
+    expect(graphViolations(geo), 'source view').toEqual([]);
+    await shot(page, info, `graph-${sample}-source`);
+
+    // Every group collapsed.
+    const nGroups = geo.groups.length;
+    for (let i = 0; i < nGroups; i++) await page.getByRole('button', { name: /^Collapse / }).first().click();
+    await expect(page.getByRole('button', { name: /^Expand / })).toHaveCount(nGroups);
+    await waitForGraph(page);
+    geo = await graphGeometry(page);
+    expect(geo.groups.every((g) => g.collapsed)).toBe(true);
+    expect(graphViolations(geo), 'collapsed groups').toEqual([]);
+    for (let i = 0; i < nGroups; i++) await page.getByRole('button', { name: /^Expand / }).first().click();
+    await expect(page.getByRole('button', { name: /^Collapse / })).toHaveCount(nGroups);
+
+    // Lowered view (supernodes, API-created kv_transfer).
+    await page.getByRole('radio', { name: /Lowered/ }).click();
+    await expect(page.getByText('Lowering graph…')).toHaveCount(0);
+    await waitForGraph(page);
+    geo = await graphGeometry(page);
+    expect(geo.ops.length).toBeGreaterThan(3);
+    expect(graphViolations(geo), 'lowered view').toEqual([]);
+    await shot(page, info, `graph-${sample}-lowered`);
+  });
+
+  test(`Inspector fits its panels — ${sample}`, async ({ page }, info) => {
+    await openStudio(page);
+    await loadGraphSample(page, sample);
+    await run(page);
+    await openTab(page, /Inspector/);
+    await expect(page.getByTestId('op-breakdown')).toBeVisible();
+    // Check every simulated row (prefill / decode have different op tables).
+    const rows = await page.getByTestId('result-row').count();
+    for (let i = 0; i < rows; i++) {
+      await page.getByRole('button', { name: `Show row ${i + 1}` }).click();
+      await expect(page.getByTestId('op-breakdown')).toBeVisible();
+      const geo = await inspectorGeometry(page);
+      expect(geo.overflow, 'elements drawn outside their panel').toEqual([]);
+      expect(geo.bars.length).toBeGreaterThan(0);
+      for (const b of geo.bars) {
+        expect(b.left).toBeGreaterThanOrEqual(b.cellLeft - 0.5);
+        expect(b.right).toBeLessThanOrEqual(b.cellRight + 0.5);
+      }
+      expect(geo.wrapped, 'wrapped numeric / bound cells').toEqual([]);
+      // At >= 1280 px the full breakdown table (incl. the bar) fits without scrolling.
+      const breakdown = geo.bodies.find((b) => b.title === 'Per-op bound breakdown')!;
+      expect(breakdown.scrollWidth, 'breakdown needs horizontal scrolling').toBeLessThanOrEqual(breakdown.clientWidth);
+      expect(geo.gauge).not.toBeNull();
+      expect(Math.abs(geo.gauge!.svg - geo.gauge!.container), 'gauge spans its card').toBeLessThanOrEqual(1);
+      expect(Math.abs(geo.gauge!.fill - geo.gauge!.frac * geo.gauge!.svg)).toBeLessThanOrEqual(1.5);
+    }
+    await shot(page, info, `inspector-${sample}`);
+  });
+}
+
+test('light and dark theme on every tab', async ({ page }, info) => {
+  await openStudio(page);
+  await run(page);
+  const bg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const light = await bg();
+  await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const dark = await bg();
+  expect(dark).not.toBe(light);
+  for (const tab of TABS) {
+    await openTab(page, tab.name);
+    if (tab.panel === 'tabpanel-graph') await waitForGraph(page);
+    // Panels / React Flow pick up the dark palette (no hard-coded light surface).
+    const surfaces = await page.evaluate((id) => {
+      const p = document.getElementById(id)!;
+      return [...p.querySelectorAll('.panel, .react-flow__node .gnode, .react-flow__node .cnode, .react-flow')]
+        .map((e) => getComputedStyle(e).backgroundColor)
+        .filter((c) => c === 'rgb(255, 255, 255)');
+    }, tab.panel);
+    expect(surfaces, `white surfaces on ${tab.panel} in dark theme`).toEqual([]);
+    const g = await panelGeometry(page);
+    expect(g.main.scrollHeight).toBe(g.main.clientHeight);
+    await shot(page, info, `dark-${tab.panel}`);
+  }
+  await page.getByRole('button', { name: 'Switch to light theme' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  expect(await bg()).toBe(light);
+});
+
+test('export buttons use an inline SVG icon (no font glyph)', async ({ page }) => {
+  await openStudio(page);
+  await run(page);
+  await openTab(page, /Inspector/);
+  const buttons = page.getByTestId('exports').getByRole('button');
+  expect(await buttons.count()).toBeGreaterThan(0);
+  for (const b of await buttons.all()) {
+    await expect(b.locator('svg.btn-icon')).toHaveCount(1);
+    expect(await b.textContent()).not.toMatch(/[⤓�]/);
+  }
+});

@@ -36,6 +36,17 @@ Quality gates (same as the CI `web` job):
 npm ci && npm run lint && npm run typecheck && npm test && npm run build
 ```
 
+Real-browser layout tests (Playwright, `web/e2e/`): they start `roofsim serve`
+on a free loopback port serving `web/dist` and assert geometry (hidden tab
+panels, Canvas 2 overlaps, Inspector overflow) at 1280×800, 1555×977 and
+2560×1272 for every bundled sample graph — jsdom performs no layout.
+
+```bash
+npx playwright install chromium        # once
+npm run build && ROOFSIM_PYTHON=/path/to/python npm run e2e   # python with roofsim[server]; default: python3
+ROOFSIM_E2E_SHOTS=/tmp/shots npm run e2e                     # also save a screenshot per tab
+```
+
 `npm run build` output (Vite 6, minified): `index.html` 0.4 kB, JS ≈ 408 kB
 (≈ 132 kB gzip), CSS ≈ 26 kB (≈ 5 kB gzip); `dist/` ≈ 434 kB total. A small Vite
 plugin (`vite.config.ts`) removes the `https://` scheme from documentation links that

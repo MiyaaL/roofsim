@@ -12,9 +12,10 @@ export function HbmGauge({ peak, capacity, oom }: { peak: number | null; capacit
       <div className="gauge-label">
         HBM {fmtNum(peak, 2)} / {fmtNum(capacity, 0)} GB ({frac === null ? '—' : `${(frac * 100).toFixed(1)}%`}) {oom ? <strong className="oom">⚠ OOM</strong> : null}
       </div>
-      <svg viewBox="0 0 200 14" width="100%" height="14" role="meter" aria-label="HBM capacity used" aria-valuemin={0} aria-valuemax={capacity ?? 0} aria-valuenow={peak ?? 0} aria-valuetext={oom ? 'out of memory' : undefined}>
-        <rect x="0" y="0" width="200" height="14" rx="3" className="gauge-track" />
-        <rect x="0" y="0" width={200 * pct} height="14" rx="3" className="gauge-fill" />
+      {/* Percent geometry (no viewBox) so the track stretches to the card width. */}
+      <svg width="100%" height="14" role="meter" aria-label="HBM capacity used" aria-valuemin={0} aria-valuemax={capacity ?? 0} aria-valuenow={peak ?? 0} aria-valuetext={oom ? 'out of memory' : undefined}>
+        <rect x="0" y="0" width="100%" height="14" rx="3" className="gauge-track" />
+        <rect x="0" y="0" width={`${pct * 100}%`} height="14" rx="3" className="gauge-fill" data-testid="hbm-gauge-fill" />
       </svg>
     </div>
   );
@@ -29,7 +30,7 @@ const PARTS = [
 
 /** One horizontal stacked bar of the per-bound times of an op (scaled to `max`). */
 export function StackedBar({ op, max }: { op: OpRow; max: number }) {
-  const W = 160;
+  const W = 120;
   let x = 0;
   return (
     <svg width={W} height="12" viewBox={`0 0 ${W} 12`} role="img" aria-label={PARTS.map(([k, b]) => `${b} ${fmtNum(op[k])} ms`).join(', ')}>
@@ -49,7 +50,8 @@ export function StackedBar({ op, max }: { op: OpRow; max: number }) {
 export function Roofline({ ops, peakTflops, hbmTbps, onSelect }: { ops: OpRow[]; peakTflops: number | null; hbmTbps: number | null; onSelect?: (id: string) => void }) {
   const pts = useMemo(() => rooflinePoints(ops), [ops]);
   if (!pts.length) return <p className="empty">No ops with positive arithmetic intensity.</p>;
-  const W = 420, Hh = 260, L = 52, B = 34, T = 10, R = 10;
+  // R leaves room for half of the last (centred) x tick label.
+  const W = 420, Hh = 260, L = 52, B = 34, T = 10, R = 24;
   const xs = pts.map((p) => p.ai);
   const ys = pts.map((p) => p.tflops);
   const ridge = peakTflops && hbmTbps ? peakTflops / hbmTbps : null;

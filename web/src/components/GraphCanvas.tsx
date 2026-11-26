@@ -32,7 +32,7 @@ const OpNode = memo(function OpNode({ id, data, selected }: NodeProps<Node<OpNod
     .filter(Boolean)
     .join(' ');
   return (
-    <div className={cls} data-testid="graph-node" data-node-id={id} data-bound={data.bound?.bound_type ?? ''}>
+    <div className={cls} data-testid="graph-node" data-node-id={id} data-group-id={data.groupId ?? ''} data-bound={data.bound?.bound_type ?? ''}>
       <Handle type="target" position={Position.Top} />
       <div className="gnode-head">
         <strong title={n.node_id}>{n.name ?? n.node_id}</strong>
@@ -71,7 +71,7 @@ const OpNode = memo(function OpNode({ id, data, selected }: NodeProps<Node<OpNod
 const GroupBox = memo(function GroupBox({ data }: NodeProps<Node<GroupNodeData>>) {
   const edit = useStudio((s) => s.edit);
   return (
-    <div className="group-box" data-testid="layer-group" style={{ width: data.width, height: data.height }}>
+    <div className="group-box" data-testid="layer-group" data-group-id={data.groupId} style={{ width: data.width, height: data.height }}>
       <div className="group-head">
         <button
           type="button"
@@ -95,7 +95,7 @@ const GroupBox = memo(function GroupBox({ data }: NodeProps<Node<GroupNodeData>>
 const GroupCard = memo(function GroupCard({ data }: NodeProps<Node<GroupNodeData>>) {
   const edit = useStudio((s) => s.edit);
   return (
-    <div className="group-card" data-testid="layer-group" style={{ width: data.width, minHeight: data.height }}>
+    <div className="group-card" data-testid="layer-group" data-group-id={data.groupId} style={{ width: data.width, minHeight: data.height }}>
       <Handle type="target" position={Position.Top} />
       <div className="group-head">
         <button

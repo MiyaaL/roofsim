@@ -11,6 +11,8 @@ export type OpNodeData = {
   expanded: boolean;
   /** True when the node does not exist in the editable document (API-created). */
   derived: boolean;
+  /** Layer group the node is drawn in (`null` = ungrouped). */
+  groupId: string | null;
 };
 
 export type GroupNodeData = {
@@ -64,7 +66,7 @@ export function graphFlow(
       selected: sel.has(v.id),
       zIndex: 2,
       style: { width: NODE_W, minHeight: NODE_H },
-      data: { node: v.node, bound: opts.bounds.get(v.id), members, expanded: opts.expanded.has(v.id), derived: !inDoc.has(v.id) } satisfies OpNodeData,
+      data: { node: v.node, bound: opts.bounds.get(v.id), members, expanded: opts.expanded.has(v.id), derived: !inDoc.has(v.id), groupId: v.groupId } satisfies OpNodeData,
     });
   }
   const edges: Edge[] = fv.edges.map((e) => ({

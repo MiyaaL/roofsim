@@ -5,13 +5,15 @@
  * Nothing here fuses, lowers or costs a graph — those results come from the API.
  */
 import type { GraphDoc, GraphEdge, GraphNode, LayerGroup, UiLayout } from './types';
-import { layeredLayout, type XY } from './layout';
+import { groupedLayout, type XY } from './layout';
 import { isObject } from './util';
 
 export const NODE_W = 190;
 export const NODE_H = 56;
-const GROUP_PAD = 28;
-const GROUP_HEADER = 30;
+/** Padding of a group box around its members. */
+export const GROUP_PAD = 28;
+/** Height of a group box header (title, ×repeat badge, stage) above the padding. */
+export const GROUP_HEADER = 30;
 
 export interface ViewNode {
   id: string;
@@ -55,11 +57,32 @@ export function findGraphNode(g: GraphDoc, id: string): GraphNode | undefined {
   return g.nodes.find((n) => n.node_id === id);
 }
 
-/** Absolute position of every node: `ui_layout` when set, else layered auto-layout. */
+/** Group of every node (`null` = ungrouped or unknown group id). */
+export function nodeGroups(g: GraphDoc): Map<string, string | null> {
+  const known = new Set(g.layer_groups.map((lg) => lg.group_id));
+  return new Map(g.nodes.map((n) => [n.node_id, n.layer_group_id && known.has(n.layer_group_id) ? n.layer_group_id : null]));
+}
+
+/**
+ * Absolute position of every node: `ui_layout` when set, else a group-aware
+ * auto-layout (each layer group is laid out as one block that leaves room for
+ * the group box padding and header, so nodes never overlap foreign group boxes
+ * and group boxes never overlap each other).
+ */
 export function graphPositions(g: GraphDoc): Map<string, XY> {
   return memo(posCache, g, () => {
     const ids = g.nodes.map((n) => n.node_id);
-    const auto = layeredLayout(ids, g.edges, { rankGap: 96, nodeGap: NODE_W + 40, direction: 'TB', origin: { x: 60, y: 60 } });
+    const auto = groupedLayout(ids, g.edges, nodeGroups(g), {
+      nodeW: NODE_W,
+      nodeH: NODE_H,
+      hGap: 40,
+      vGap: 40,
+      groupPadX: GROUP_PAD,
+      groupTop: GROUP_PAD + GROUP_HEADER,
+      groupBottom: GROUP_PAD,
+      blockGap: 40,
+      origin: { x: 60, y: 60 },
+    });
     const out = new Map<string, XY>();
     for (const n of g.nodes) out.set(n.node_id, hasXY(n.ui_layout) ? { x: n.ui_layout.x, y: n.ui_layout.y } : auto.get(n.node_id)!);
     return out;
