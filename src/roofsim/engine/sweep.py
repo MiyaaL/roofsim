@@ -319,8 +319,13 @@ def simulate_scenario(
     mode: str | None = None,
     binds: Mapping[str, int] | None = None,
     pricing: Mapping[str, Any] | None = None,
+    graph_patch: Mapping[str, Any] | None = None,
 ) -> SimulationRecord:
-    """Simulate one scenario on one role.  Raises on any error (CLI ``simulate``)."""
+    """Simulate one scenario on one role.  Raises on any error (CLI ``simulate``).
+
+    ``graph_patch`` is an inline ``graph_patch.json`` document forwarded to
+    :func:`simulate_step` (``None`` keeps ``fusions.graph_patch_path`` semantics).
+    """
     phase = str(scenario.get("phase"))
     role_name = select_role(deployment, phase, role)
     bindings = resolve_bindings(graph, scenario_bindings(scenario), binds)
@@ -334,6 +339,7 @@ def simulate_scenario(
         bindings,
         config,
         scenario_name=str(scenario.get("name", "")),
+        graph_patch=graph_patch,
     )
     return SimulationRecord(
         scenario=str(scenario.get("name", "")),
@@ -457,6 +463,7 @@ def run_sweep(
     mode: str | None = None,
     binds: Mapping[str, int] | None = None,
     pricing: Mapping[str, Any] | None = None,
+    graph_patch: Mapping[str, Any] | None = None,
 ) -> list[SimulationRecord]:
     """Cartesian sweep; failing points become ``status="error"`` records."""
     records: list[SimulationRecord] = []
@@ -468,7 +475,8 @@ def run_sweep(
             phase = str(sc.get("phase"))
             try:
                 rec = simulate_scenario(
-                    graph, topology, dep, sc, role=role, mode=mode, binds=bd, pricing=pricing
+                    graph, topology, dep, sc, role=role, mode=mode, binds=bd, pricing=pricing,
+                    graph_patch=graph_patch,
                 )
             except (ValueError, KeyError, ZeroDivisionError) as exc:
                 try:
