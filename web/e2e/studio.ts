@@ -189,3 +189,48 @@ export function inspectorGeometry(page: Page): Promise<InspectorGeometry> {
     };
   });
 }
+
+export interface LabelGeometry {
+  labels: { edge: string; text: string; box: Box }[];
+  heads: { group: string; box: Box }[];
+}
+
+/** Rendered edge-label boxes and group-header boxes on Canvas 2 (issue #31). */
+export function labelGeometry(page: Page): Promise<LabelGeometry> {
+  return page.getByTestId('graph-canvas').evaluate((root) => {
+    const box = (el: Element) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height };
+    };
+    return {
+      labels: [...root.querySelectorAll('.react-flow__edge')]
+        .map((e) => ({ e, t: e.querySelector('.react-flow__edge-textwrapper') }))
+        .filter((x) => !!x.t)
+        .map(({ e, t }) => ({ edge: e.getAttribute('data-id') ?? '', text: t!.textContent ?? '', box: box(t!) })),
+      heads: [...root.querySelectorAll<HTMLElement>('[data-testid=layer-group]')].map((g) => ({
+        group: g.dataset.groupId!,
+        box: box(g.classList.contains('group-card') ? g : g.querySelector('.group-head')!),
+      })),
+    };
+  });
+}
+
+/** Smallest rendered (on-screen, zoom-scaled) font size of any text inside `selector` under `testId`. */
+export function minRenderedFontPx(page: Page, testId: string, selector: string): Promise<{ min: number; count: number; zoom: number }> {
+  return page.getByTestId(testId).evaluate(
+    (root, sel) => {
+      const vp = root.querySelector<HTMLElement>('.react-flow__viewport')!;
+      const zoom = new DOMMatrixReadOnly(getComputedStyle(vp).transform).a;
+      let min = Infinity;
+      let count = 0;
+      for (const el of root.querySelectorAll<HTMLElement>(sel)) {
+        const hasText = [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim());
+        if (!hasText) continue;
+        count += 1;
+        min = Math.min(min, parseFloat(getComputedStyle(el).fontSize) * zoom);
+      }
+      return { min, count, zoom };
+    },
+    selector,
+  );
+}

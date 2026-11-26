@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
-import { graphGeometry, graphViolations, inspectorGeometry, loadGraphSample, openStudio, openTab, panelGeometry, run, trackErrors, waitForGraph } from './studio';
+import { graphGeometry, graphViolations, inspectorGeometry, intersects, labelGeometry, loadGraphSample, minRenderedFontPx, openStudio, openTab, panelGeometry, run, trackErrors, waitForGraph } from './studio';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Every bundled sample graph (the same directory `/api/v1/samples` lists). */
@@ -134,6 +134,78 @@ for (const sample of SAMPLE_GRAPHS) {
     await shot(page, info, `inspector-${sample}`);
   });
 }
+
+for (const sample of SAMPLE_GRAPHS) {
+  test(`Canvas 2 edge labels never cover a group header — ${sample}`, async ({ page }, info) => {
+    await openStudio(page);
+    await loadGraphSample(page, sample);
+    await openTab(page, /Canvas 2/);
+    const check = async (what: string) => {
+      await waitForGraph(page);
+      const g = await labelGeometry(page);
+      expect(g.labels.length, `${what}: edge labels`).toBeGreaterThan(0);
+      expect(g.heads.length, `${what}: group headers`).toBeGreaterThan(0);
+      const hits = g.labels.flatMap((l) => g.heads.filter((h) => intersects(l.box, h.box)).map((h) => `${l.text} (${l.edge}) over ${h.group}`));
+      expect(hits, `${what}: edge label / group header intersections`).toEqual([]);
+    };
+    await check('source view');
+    await shot(page, info, `labels-${sample}`);
+    // Collapsed cards carry their title too.
+    await page.getByRole('button', { name: /^Collapse / }).first().click();
+    await expect(page.getByRole('button', { name: /^Expand / })).toHaveCount(1);
+    await check('first group collapsed');
+  });
+
+  test(`Canvas 2 is readable at first paint — ${sample}`, async ({ page }, info) => {
+    await openStudio(page);
+    await loadGraphSample(page, sample);
+    await openTab(page, /Canvas 2/);
+    await waitForGraph(page);
+    const f = await minRenderedFontPx(page, 'graph-canvas', '[data-testid=graph-node], [data-testid=graph-node] *, [data-testid=layer-group] *');
+    expect(f.count).toBeGreaterThan(3);
+    expect(f.min, `smallest node text at zoom ${f.zoom.toFixed(2)}`).toBeGreaterThanOrEqual(10);
+    // Anchored at the top: the first rows of the graph are on screen.
+    const canvas = (await page.getByTestId('graph-canvas').locator('.react-flow').boundingBox())!;
+    const geo = await graphGeometry(page);
+    const top = Math.min(...geo.groups.map((g) => g.box.y), ...geo.ops.map((o) => o.box.y));
+    expect(top).toBeGreaterThanOrEqual(canvas.y);
+    expect(top).toBeLessThan(canvas.y + canvas.height / 2);
+    await shot(page, info, `first-paint-${sample}`);
+  });
+}
+
+test('Canvas 1 is readable at first paint; self-links render as a labelled, selectable loop', async ({ page }, info) => {
+  await openStudio(page);
+  await openTab(page, /Canvas 1/);
+  const canvas = page.getByTestId('cluster-canvas');
+  await expect(canvas.locator('[data-testid=cluster-node]').first()).toBeVisible();
+  const f = await minRenderedFontPx(page, 'cluster-canvas', '[data-testid=cluster-node], [data-testid=cluster-node] *');
+  expect(f.min, `smallest node text at zoom ${f.zoom.toFixed(2)}`).toBeGreaterThanOrEqual(10);
+
+  // cluster_b300_single_node has link-node0-roce-fabric: node-0 -> node-0.
+  const loop = canvas.locator('.react-flow__edge[data-id="link-node0-roce-fabric"]');
+  const label = loop.locator('.react-flow__edge-textwrapper');
+  await expect(label).toBeVisible();
+  await expect(label).toContainText('roce');
+  const flowBox = (await canvas.locator('.react-flow').boundingBox())!;
+  const lb = (await label.boundingBox())!;
+  expect(lb.x).toBeGreaterThanOrEqual(flowBox.x);
+  expect(lb.y).toBeGreaterThanOrEqual(flowBox.y);
+  expect(lb.x + lb.width).toBeLessThanOrEqual(flowBox.x + flowBox.width);
+  expect(lb.y + lb.height).toBeLessThanOrEqual(flowBox.y + flowBox.height);
+  // A real loop, not a stub: the path reaches out beside the node and the label sits outside it.
+  const node = (await canvas.getByLabel('compute node-0').boundingBox())!;
+  const path = (await loop.locator('path.react-flow__edge-path').boundingBox())!;
+  expect(path.x + path.width).toBeGreaterThan(node.x + node.width + 10);
+  expect(path.height).toBeGreaterThan(node.height);
+  expect(intersects(lb, node)).toBe(false);
+  await shot(page, info, 'cluster-self-loop');
+
+  // Still selectable / editable: clicking the loop opens the link editor.
+  await loop.locator('path.react-flow__edge-interaction').click({ position: { x: path.width - 2, y: path.height / 2 } });
+  await expect(page.getByTestId('link-editor')).toBeVisible();
+  await expect(page.getByTestId('link-editor')).toContainText('roce');
+});
 
 test('light and dark theme on every tab', async ({ page }, info) => {
   await openStudio(page);

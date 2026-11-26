@@ -1,8 +1,10 @@
 /** Maps a (folded) SimGraph view to React Flow nodes/edges. No React here besides types. */
 import type { Edge, Node } from '@xyflow/react';
 import type { GraphDoc, GraphNode } from '../model/types';
-import { foldedView, NODE_H, NODE_W, resolvePositions, supernodeMembers, isSupernode } from '../model/graph';
+import { foldedView, GROUP_HEADER, NODE_H, NODE_W, resolvePositions, supernodeMembers, isSupernode } from '../model/graph';
 import type { NodeBound } from '../model/results';
+import type { Rect } from '../model/edgeLabel';
+import type { PlacedEdgeData } from './flowExtras';
 
 export type OpNodeData = {
   node: GraphNode;
@@ -30,7 +32,7 @@ export function graphFlow(
   view: GraphDoc,
   doc: GraphDoc,
   opts: { selected: readonly string[]; bounds: Map<string, NodeBound>; expanded: ReadonlySet<string> },
-): { nodes: Node[]; edges: Edge[] } {
+): { nodes: Node[]; edges: Edge<PlacedEdgeData>[] } {
   const pos = resolvePositions(view, doc);
   const fv = foldedView(view, pos, doc);
   const inDoc = new Set(doc.nodes.map((n) => n.node_id));
@@ -69,13 +71,20 @@ export function graphFlow(
       data: { node: v.node, bound: opts.bounds.get(v.id), members, expanded: opts.expanded.has(v.id), derived: !inDoc.has(v.id), groupId: v.groupId } satisfies OpNodeData,
     });
   }
-  const edges: Edge[] = fv.edges.map((e) => ({
+  // Edge labels must not cover group titles (issue #31): every group header and
+  // collapsed card is an obstacle for label placement (see PlacedLabelEdge).
+  const obstacles: Rect[] = fv.groups.map((g) =>
+    g.collapsed ? { x: g.position.x, y: g.position.y, width: g.width, height: g.height } : { x: g.position.x, y: g.position.y, width: g.width, height: GROUP_HEADER },
+  );
+  const edges: Edge<PlacedEdgeData>[] = fv.edges.map((e) => ({
     id: e.id,
+    type: 'placed',
     source: e.source,
     target: e.target,
     label: e.label,
     className: e.kind ? `gedge kind-${e.kind}` : 'gedge',
     zIndex: 1,
+    data: { obstacles },
   }));
   return { nodes, edges };
 }

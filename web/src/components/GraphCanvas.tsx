@@ -13,6 +13,7 @@ import { graphFlow, type GroupNodeData, type OpNodeData } from './graphFlow';
 import { Empty, ErrorBox, Loading } from './common';
 import { FuseDialog } from './FuseDialog';
 import { useMeasured } from './useMeasured';
+import { InitialViewport, PlacedLabelEdge } from './flowExtras';
 
 function BoundTag({ bound }: { bound?: { bound_type: string; t_total_ms: number } }) {
   if (!bound) return null;
@@ -121,6 +122,7 @@ const GroupCard = memo(function GroupCard({ data }: NodeProps<Node<GroupNodeData
 });
 
 const nodeTypes = { op: OpNode, groupBox: GroupBox, groupCard: GroupCard };
+const edgeTypes = { placed: PlacedLabelEdge };
 
 export function BoundLegend() {
   return (
@@ -281,16 +283,17 @@ export function GraphCanvas() {
             nodes={flow.nodes}
             edges={flow.edges}
             nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
             onNodesChange={onNodesChange}
             onPaneClick={() => s.select2([])}
             multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
             selectionKeyCode="Shift"
             nodesConnectable={false}
             deleteKeyCode={null}
-            fitView
             minZoom={0.1}
             proOptions={{ hideAttribution: true }}
           >
+            <InitialViewport fitKey={`graph:${doc.graph_id}`} />
             <Background />
             <Controls />
           </ReactFlow>
