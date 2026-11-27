@@ -47,9 +47,13 @@ is not already on that edge; pre-existing ones are annotated instead) all end up
 with ``attributes["collective_kind" | "parallelism" | "group_size"]``:
 
 * **TP** ``all_reduce`` on the block branch feeding each residual add.  A residual
-  add is an ``elementwise`` node with >= 2 inputs where one input is a skip
-  connection (not delivered by an in-edge, or produced by an ancestor of another
-  in-edge's producer); the branch must contain TP-sharded compute.
+  add is an ``elementwise`` node with >= 2 inputs where one input is the block's
+  input stream (the skip): a floating tensor of the join's shape, produced by a
+  graph node that is an ancestor of another input's producer (delivered by an
+  in-edge or, under layer-template folding, undelivered).  Model inputs (token
+  positions, masks, KV caches), index dtypes and shape-mismatched operands never
+  qualify (Issue #43).  The branch between the skip and the join must contain
+  TP-sharded compute.
 * **EP** ``all_to_all`` dispatch before and combine after expert compute
   (``grouped_gemm`` / ``moe_fused``).
 * **PP** one ``p2p`` per layer-group boundary (``attributes["count"] = pp - 1``).
@@ -458,43 +462,100 @@ def _splice(
 # --------------------------------------------------------------------------- #
 # Insertion rules                                                             #
 # --------------------------------------------------------------------------- #
-def _residual_branch_edges(graph: SimGraph, node: SimNode) -> list[SimEdge]:
+#: Index / mask dtypes: never a residual stream (token positions, ids, masks).
+#: ``int8`` is deliberately absent: it can be a quantized activation stream.
+_INDEX_DTYPE_RE = re.compile(r"^(bool|uint8|u?int(16|32|64))$")
+
+
+def _stream_like(t: TensorMeta | None, out_shapes: list[list[Any]]) -> bool:
+    """``t`` can be one operand of a residual add producing ``out_shapes``.
+
+    A residual add sums two activations of the node's own output shape; index
+    tensors (int positions, masks) and shape-changing operands do not qualify.
+    """
+    if t is None or _INDEX_DTYPE_RE.match(str(t.dtype).lower()):
+        return False
+    return not out_shapes or list(t.shape) in out_shapes
+
+
+def _residual_split(graph: SimGraph, node: SimNode) -> tuple[list[SimEdge], set[str]]:
+    """``(branch in-edges, skip producer ids)`` when ``node`` is a residual add.
+
+    A residual add is an ``elementwise`` node with >= 2 inputs where one input
+    (the *skip*) is the block's input stream: a stream-like tensor produced by
+    a node of the graph that is a strict ancestor of another input's producer,
+    i.e. the stream feeds the branch and also bypasses it.  The skip is either
+    delivered by an in-edge, or undelivered (layer-template folding) but still
+    produced by such an ancestor.  Tensors no node produces (model inputs such
+    as token positions, masks, KV caches) never qualify.  The remaining
+    stream-like in-edges are the branches.
+    """
     if node.op_type is not OpType.ELEMENTWISE or len(node.inputs) < 2:
-        return []
+        return [], set()
+    nodes = node_map(graph)
+    out_shapes = [list(t.shape) for t in node.outputs]
     in_edges = _data_in_edges(graph, node.node_id)
-    delivered = {e.tensor_name for e in in_edges}
-    has_skip = any(t.name not in delivered for t in node.inputs)
-    skip_srcs: set[str] = set()
+    if not in_edges:
+        return [], set()
     anc = {e.src: ancestors(graph, e.src) for e in in_edges}
+    skip_srcs: set[str] = set()
     for e in in_edges:
-        if any(e.src in anc[o.src] for o in in_edges if o is not e):
+        if not _stream_like(_payload(nodes[e.src], node, e.tensor_name), out_shapes):
+            continue
+        if any(e.src in anc[o.src] for o in in_edges if o.src != e.src):
             skip_srcs.add(e.src)
-    if not has_skip and not skip_srcs:
-        return []
-    branches = [e for e in in_edges if e.src not in skip_srcs]
-    return branches
+    delivered = {e.tensor_name for e in in_edges}
+    skip_names: set[str | None] = set()
+    undelivered = [t for t in node.inputs if t.name not in delivered and _stream_like(t, out_shapes)]
+    if undelivered:
+        names = {t.name for t in undelivered}
+        branch_anc = set().union(*(anc[e.src] for e in in_edges if e.src not in skip_srcs))
+        for n in graph.nodes:
+            produced = names & {t.name for t in n.outputs}
+            if produced and n.node_id != node.node_id and n.node_id in branch_anc:
+                skip_srcs.add(n.node_id)
+                skip_names |= produced
+    if not skip_srcs:
+        return [], set()
+    skip_names |= {e.tensor_name for e in in_edges if e.src in skip_srcs}
+    skip_shapes = [list(t.shape) for t in node.inputs if t.name in skip_names]
+    branches = []
+    for e in in_edges:
+        payload = _payload(nodes[e.src], node, e.tensor_name)
+        # a residual sums same-shape operands; an undeclared payload is kept
+        # (``_splice`` declines it, as before)
+        if e.src not in skip_srcs and (payload is None or _stream_like(payload, skip_shapes)):
+            branches.append(e)
+    return branches, skip_srcs
 
 
-def _branch_has_tp_compute(graph: SimGraph, edge: SimEdge, residual: SimNode) -> bool:
+def _branch_has_tp_compute(graph: SimGraph, edge: SimEdge, residual: SimNode, skip_srcs: set[str]) -> bool:
+    """The branch region between the skip stream and the join holds TP compute.
+
+    The region is ``edge.src`` and its ancestors, minus the skip producers and
+    their ancestors (upstream of the stream) and minus sibling in-edges that do
+    not feed this branch.  Bounding by the skip stream (not by layer group) also
+    covers joins attributed to the next layer's group (fused add + norm
+    prologues of captured graphs).
+    """
     nodes = node_map(graph)
     region = ancestors(graph, edge.src) | {edge.src}
+    for src in skip_srcs:
+        region -= ancestors(graph, src) | {src}
     for other in _data_in_edges(graph, residual.node_id):
         if other.src != edge.src and other.src not in region:
             region -= ancestors(graph, other.src) | {other.src}
-    return any(
-        nodes[nid].layer_group_id == residual.layer_group_id
-        and _has_ops(nodes[nid], _TP_COMPUTE_OPS)
-        for nid in region
-    )
+    return any(_has_ops(nodes[nid], _TP_COMPUTE_OPS) for nid in region)
 
 
 def _insert_tp(graph: SimGraph, degrees: Mapping[str, int], pass_name: str) -> None:
     for node in list(graph.nodes):
-        for edge in _residual_branch_edges(graph, node):
+        branches, skip_srcs = _residual_split(graph, node)
+        for edge in branches:
             src = node_map(graph)[edge.src]
             if _producer_is(src, "all_reduce", edge.tensor_name):
                 continue
-            if not _branch_has_tp_compute(graph, edge, node):
+            if not _branch_has_tp_compute(graph, edge, node, skip_srcs):
                 continue
             _splice(graph, edge, "all_reduce", "tp", "tp_all_reduce", node.layer_group_id, degrees, pass_name)
 

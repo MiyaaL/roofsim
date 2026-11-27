@@ -99,7 +99,7 @@ reported unread in decode, and the weight-byte check accounts for both.
 * Primitives: decoder attention kind and heads (`gqa` 8/2; DeepSeek `mha` in prefill, `mla` in decode), each declaring a `[B, S_ctx, ...]` KV cache; exactly one `lm_head` (tied for Qwen2 / Gemma3); MoE `moe_router` -> `moe_fused` edge with `top_k == 2`, `n_experts == 8`; dense models have no MoE ops; the VLM has 2 vision attention layers in prefill and 0 in decode.
 * Folding: the largest group's `repeat` equals the repeated decoder layers (divided by the layer period, which is 2 for Gemma3's sliding/full pair). The folded op multiset times `repeat` equals the unfolded multiset, and so does `expand_layer_groups()`.
 * Weights: folded == unfolded weight bytes, and weight bytes == parameter bytes - unread + derived.
-* Lowering + `simulate_step` succeed in all 32 cells per phase. TP inserts TP all-reduces; EP inserts all-to-all dispatch/combine for MoE models; P-D prefill bills a positive `kv_transfer`. The KV footprint is positive, and decode step time and KV footprint grow with `S_ctx`.
+* Lowering + `simulate_step` succeed in all 32 cells per phase. TP inserts exactly two TP all-reduces per layer (attention + MLP/MoE; #43); EP inserts all-to-all dispatch/combine for MoE models; P-D prefill bills a positive `kv_transfer`. The KV footprint is positive, and decode step time and KV footprint grow with `S_ctx`.
 
 ### Scaling check
 
@@ -193,10 +193,13 @@ possible).
 
 ## Known issues found by the suite
 
-* **#43**: the TP sharding pass treats an `elementwise` op reading a model
-  input (rotary embedding + int64 `positions`) as a residual add, so it
-  inserts one spurious TP all-reduce per layer after the column-parallel QKV
-  GEMM. The suite only asserts at least one TP all-reduce, so it is
-  unaffected. TP step times for captured models are overstated until #43 is
-  fixed.
+* **#43** (fixed): the TP sharding pass used to treat an `elementwise` op
+  reading a model input (rotary embedding + int64 `positions`), a KV-buffer
+  `copy_`, a rotate-half `cat` or a `type_as` as a residual add, inserting
+  spurious TP all-reduces (Llama: 9 instead of 6 for 3 layers; DeepSeek-V3
+  prefill: 9 nodes incl. rope / `copy_` branches, while missing the layer-0
+  o_proj all-reduce). A residual add now needs a floating, same-shape skip
+  stream produced upstream of the branch. The suite asserts exactly two TP
+  all-reduces per layer per step (`tp_all_reduce_count`, layer-group repeat
+  included; the Gemma3 vision tower adds its 2 layers in prefill).
 * **#37**: ungrouped nodes cannot be phase-gated (see the VLM caveat above).
