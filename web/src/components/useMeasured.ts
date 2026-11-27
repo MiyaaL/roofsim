@@ -38,5 +38,5 @@ export function useMeasured() {
     [sizes],
   );
 
-  return { record, attach };
+  return { record, attach, sizes };
 }

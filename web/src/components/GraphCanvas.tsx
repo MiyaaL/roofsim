@@ -1,9 +1,10 @@
 /** Canvas 2 — compute graph & fusion editor (`graph` + `graph_patch`). */
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { Background, Controls, Handle, Position, ReactFlow, type Node, type NodeChange, type NodeProps } from '@xyflow/react';
 import { useDocs, useStudio } from '../store/context';
 import { previewKey, type GraphView } from '../store/store';
-import { findGraphNode, isSupernode, moveGraphNodes, resolvePositions, setGroupCollapsed, fusionSource } from '../model/graph';
+import { findGraphNode, hasStoredPositions, isSupernode, moveGraphNodes, resetGraphLayout, resolvePositions, setGroupCollapsed, fusionSource } from '../model/graph';
+import { resolveGraphDrop } from '../model/collision';
 import { isPatchEmpty, normalisePatch } from '../model/patch';
 import { setFusionPreset } from '../model/deployment';
 import { boundMeta, fmtNum, nodeBounds, BOUND_META } from '../model/results';
@@ -73,7 +74,8 @@ const GroupBox = memo(function GroupBox({ data }: NodeProps<Node<GroupNodeData>>
   const edit = useStudio((s) => s.edit);
   return (
     <div className="group-box" data-testid="layer-group" data-group-id={data.groupId} style={{ width: data.width, height: data.height }}>
-      <div className="group-head">
+      {/* The node wrapper is click-through (issue #51): only the header takes pointer events and drags the group. */}
+      <div className="group-head" style={{ pointerEvents: 'all' }}>
         <button
           type="button"
           className="link-btn nodrag"
@@ -167,7 +169,9 @@ export function GraphCanvas() {
   const sim = s.simulation;
   const bounds = useMemo(() => (sim.status === 'ok' && sim.data ? nodeBounds(sim.data, sim.rowIndex) : new Map()), [sim.status, sim.data, sim.rowIndex]);
   const doc = docs.graph;
-  const { attach, record } = useMeasured();
+  const { attach, record, sizes } = useMeasured();
+  /** Document nodes moved by the drag gesture in progress, and its undo coalesce key. */
+  const drag = useRef<{ moved: Set<string>; key: string | null }>({ moved: new Set(), key: null });
   const built = useMemo(
     () => (view && doc ? graphFlow(view, doc, { selected: s.sel2, bounds, expanded: s.expanded }) : { nodes: [], edges: [] }),
     [view, doc, s.sel2, bounds, s.expanded],
@@ -221,11 +225,22 @@ export function GraphCanvas() {
           }
         }
       }
-      if (moves.size) st.edit('graph', (g) => moveGraphNodes(g, moves), `move-graph:${[...moves.keys()].sort().join(',')}`);
-      if (sealAfter) st.sealHistory();
+      if (moves.size) {
+        const key = `move-graph:${[...moves.keys()].sort().join(',')}`;
+        st.edit('graph', (g) => moveGraphNodes(g, moves), key);
+        for (const id of moves.keys()) drag.current.moved.add(id);
+        drag.current.key = key;
+      }
+      if (sealAfter) {
+        // Issue #51: a drop never leaves blocks overlapping; the push is part of the same undo step.
+        const { moved, key } = drag.current;
+        drag.current = { moved: new Set(), key: null };
+        if (moved.size) st.edit('graph', (g) => resolveGraphDrop(g, moved, { sizes }), key ?? undefined);
+        st.sealHistory();
+      }
       if (selChanged) st.select2([...selected]);
     },
-    [view, doc, s, flow.nodes, record],
+    [view, doc, s, flow.nodes, record, sizes],
   );
 
   if (!doc) return <Empty>No graph document. Load a sample or import a SimGraph JSON file.</Empty>;
@@ -268,6 +283,18 @@ export function GraphCanvas() {
             {docs.deployment?.fusions?.preset && !presets.some((p) => p.name === docs.deployment?.fusions?.preset) ? <option value={docs.deployment.fusions.preset}>{docs.deployment.fusions.preset}</option> : null}
           </select>
         </label>
+        <button
+          type="button"
+          disabled={!hasStoredPositions(doc)}
+          title="Clear every stored node position and return to the automatic layout"
+          onClick={() => {
+            s.sealHistory();
+            s.edit('graph', resetGraphLayout);
+            s.sealHistory();
+          }}
+        >
+          Reset layout
+        </button>
         <span className="hint" data-testid="patch-summary">
           graph_patch: {patch.fusion_groups.length} group(s){patch.unfuse.length ? `, ${patch.unfuse.length} unfuse` : ''}
         </span>
