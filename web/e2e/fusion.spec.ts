@@ -5,7 +5,7 @@
  * supernode present. Runs once per viewport project (see playwright.config.ts).
  */
 import { expect, test, type Page } from '@playwright/test';
-import { graphGeometry, graphViolations, intersects, labelGeometry, loadGraphSample, openStudio, openTab, trackErrors, waitForGraph } from './studio';
+import { graphGeometry, graphViolations, intersects, labelGeometry, loadGraphSample, openStudio, openTab, revealInCanvas, trackErrors, waitForGraph } from './studio';
 
 const APPLY = '/api/v1/graph/patch/apply';
 const PRESET_GROUP = 'dec_grouped_experts__megamoe';
@@ -21,6 +21,18 @@ test.afterEach(async ({ page }) => {
 
 const canvas = (page: Page) => page.getByTestId('graph-canvas');
 const node = (page: Page, id: string) => canvas(page).locator(`[data-testid=graph-node][data-node-id="${id}"]`);
+
+/**
+ * Click a Canvas 2 node (optionally with Shift) and wait until the selection took effect.
+ * The node is panned into view first: a click on a node outside the visible canvas is
+ * swallowed by the React Flow pane (issue #53).
+ */
+async function clickNode(page: Page, id: string, selected: string[], modifiers: ('Shift')[] = []): Promise<void> {
+  await revealInCanvas(page, 'graph-canvas', node(page, id));
+  await node(page, id).click({ modifiers });
+  await expect(canvas(page).getByRole('button', { name: /^Fuse/ })).toHaveText(`Fuse (${selected.length})`);
+  for (const s of selected) await expect(canvas(page).locator(`.react-flow__node[data-id="${s}"]`)).toHaveClass(/\bselected\b/);
+}
 
 /** Layout invariants (#29 / #31) of the currently displayed Canvas 2 view. */
 async function expectCleanLayout(page: Page, what: string): Promise<void> {
@@ -44,10 +56,10 @@ test('fuse two adjacent ops on Canvas 2, then unfuse them (Source view)', async 
   const members = ['dec_qkv_proj', 'dec_gqa_attn'];
 
   // Select two adjacent ops with the mouse (click, Shift+click) and fuse them.
-  await node(page, members[0]!).click();
-  await node(page, members[1]!).click({ modifiers: ['Shift'] });
+  await clickNode(page, members[0]!, [members[0]!]);
+  await clickNode(page, members[1]!, members, ['Shift']);
   const fuseBtn = canvas(page).getByRole('button', { name: /^Fuse/ });
-  await expect(fuseBtn).toHaveText('Fuse (2)');
+  await expect(fuseBtn).toBeEnabled();
   await fuseBtn.click();
   const dialog = page.getByTestId('fuse-dialog');
   await dialog.getByLabel('group_id').fill('qkv_attn');
@@ -72,7 +84,9 @@ test('fuse two adjacent ops on Canvas 2, then unfuse them (Source view)', async 
   await expectCleanLayout(page, 'source view re-applied after reload');
 
   // Unfuse: select the supernode, original nodes are back.
-  await node(page, 'qkv_attn').click();
+  await waitForGraph(page);
+  await clickNode(page, 'qkv_attn', ['qkv_attn']);
+  await expect(canvas(page).getByRole('button', { name: 'Unfuse' })).toBeEnabled();
   await canvas(page).getByRole('button', { name: 'Unfuse' }).click();
   await expect(node(page, 'qkv_attn')).toHaveCount(0);
   for (const m of members) await expect(node(page, m)).toHaveCount(1);
@@ -92,7 +106,11 @@ test('unfuse the sglang_megamoe preset group: the Source view shows the un-fused
   await page.getByRole('radio', { name: /Lowered/ }).click();
   await expect(page.getByText('Lowering graph…')).toHaveCount(0);
   await expect(node(page, PRESET_GROUP)).toContainText('fused_supernode');
-  await node(page, PRESET_GROUP).click();
+  await waitForGraph(page);
+  // At 1280x800 this supernode lies below the visible canvas: the unconditional click here
+  // was lost to the pane and `Unfuse` stayed disabled until the test timed out (1c619b3).
+  await clickNode(page, PRESET_GROUP, [PRESET_GROUP]);
+  await expect(canvas(page).getByRole('button', { name: 'Unfuse' })).toBeEnabled();
   await canvas(page).getByRole('button', { name: 'Unfuse' }).click();
   await expect(canvas(page).getByTestId('patch-summary')).toHaveText('graph_patch: 0 group(s), 1 unfuse');
 
