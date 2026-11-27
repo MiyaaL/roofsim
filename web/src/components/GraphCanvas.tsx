@@ -3,11 +3,12 @@ import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { Background, Controls, Handle, Position, ReactFlow, type Node, type NodeChange, type NodeProps } from '@xyflow/react';
 import { useDocs, useStudio } from '../store/context';
 import { previewKey, type GraphView } from '../store/store';
-import { findGraphNode, hasStoredPositions, isSupernode, moveGraphNodes, resetGraphLayout, resolvePositions, setGroupCollapsed, fusionSource } from '../model/graph';
+import { findGraphNode, hasStoredPositions, isSupernode, moveGraphNodes, resetGraphLayout, setGroupCollapsed, fusionSource } from '../model/graph';
+import { resolvePositions } from '../model/placement';
 import { resolveGraphDrop } from '../model/collision';
 import { isPatchEmpty, normalisePatch } from '../model/patch';
 import { setFusionPreset } from '../model/deployment';
-import { boundMeta, fmtNum, nodeBounds, BOUND_META } from '../model/results';
+import { boundMeta, fmtNum, nodeBounds, rowRole, BOUND_META } from '../model/results';
 import type { BoundType } from '../api/types';
 import type { GraphDoc } from '../model/types';
 import { graphFlow, type GroupNodeData, type OpNodeData } from './graphFlow';
@@ -30,17 +31,49 @@ const OpNode = memo(function OpNode({ id, data, selected }: NodeProps<Node<OpNod
   const toggleExpanded = useStudio((s) => s.toggleExpanded);
   const n = data.node;
   const supernode = isSupernode(n);
-  const cls = ['gnode', supernode ? 'supernode' : '', data.bound ? `bound-${data.bound.bound_type}` : '', selected ? 'selected' : '', data.derived && !supernode ? 'derived' : '']
+  const cls = [
+    'gnode',
+    supernode ? 'supernode' : '',
+    data.bound ? `bound-${data.bound.bound_type}` : '',
+    selected ? 'selected' : '',
+    data.derived && !supernode ? 'derived' : '',
+    data.unbilled ? 'unbilled' : '',
+  ]
     .filter(Boolean)
     .join(' ');
   return (
-    <div className={cls} data-testid="graph-node" data-node-id={id} data-group-id={data.groupId ?? ''} data-bound={data.bound?.bound_type ?? ''}>
+    <div
+      className={cls}
+      data-testid="graph-node"
+      data-node-id={id}
+      data-group-id={data.groupId ?? ''}
+      data-bound={data.bound?.bound_type ?? ''}
+      data-unbilled={data.unbilled ? 'true' : undefined}
+      data-inserted-by={data.insertedBy}
+    >
       <Handle type="target" position={Position.Top} />
       <div className="gnode-head">
         <strong title={n.node_id}>{n.name ?? n.node_id}</strong>
         <span className="op-type">{n.op_type}</span>
       </div>
+      {data.insertedBy ? (
+        <div className="gnode-badges">
+          <span className="auto-badge" data-testid="auto-badge" title={`Inserted by ${data.insertedBy}`}>
+            auto
+          </span>
+          {data.transfer ? (
+            <span className="transfer-roles" data-testid="transfer-roles">
+              {data.transfer.src} → {data.transfer.dst}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       <BoundTag bound={data.bound} />
+      {data.unbilled ? (
+        <span className="unbilled-tag" data-testid="unbilled-tag">
+          {data.unbilled}
+        </span>
+      ) : null}
       {supernode ? (
         <div className="members">
           <button
@@ -126,6 +159,26 @@ const GroupCard = memo(function GroupCard({ data }: NodeProps<Node<GroupNodeData
 const nodeTypes = { op: OpNode, groupBox: GroupBox, groupCard: GroupCard };
 const edgeTypes = { placed: PlacedLabelEdge };
 
+/** Edge styles on Canvas 2 (issue #55): never colour-only — the dash pattern is drawn in the legend. */
+export function EdgeLegend() {
+  return (
+    <ul className="legend edge-legend" aria-label="Edge legend" data-testid="edge-legend">
+      <li>
+        <svg className="edge-swatch" width="26" height="8" aria-hidden="true">
+          <line x1="1" y1="4" x2="25" y2="4" />
+        </svg>
+        tensor
+      </li>
+      <li>
+        <svg className="edge-swatch control" width="26" height="8" aria-hidden="true">
+          <line x1="1" y1="4" x2="25" y2="4" strokeDasharray="6 4" />
+        </svg>
+        control
+      </li>
+    </ul>
+  );
+}
+
 export function BoundLegend() {
   return (
     <ul className="legend" aria-label="Bound type legend" data-testid="bound-legend">
@@ -168,13 +221,14 @@ export function GraphCanvas() {
   const [fuseOpen, setFuseOpen] = useState(false);
   const sim = s.simulation;
   const bounds = useMemo(() => (sim.status === 'ok' && sim.data ? nodeBounds(sim.data, sim.rowIndex) : new Map()), [sim.status, sim.data, sim.rowIndex]);
+  const stepRole = sim.status === 'ok' && sim.data ? rowRole(sim.data, sim.rowIndex) : null;
   const doc = docs.graph;
   const { attach, record, sizes } = useMeasured();
   /** Document nodes moved by the drag gesture in progress, and its undo coalesce key. */
   const drag = useRef<{ moved: Set<string>; key: string | null }>({ moved: new Set(), key: null });
   const built = useMemo(
-    () => (view && doc ? graphFlow(view, doc, { selected: s.sel2, bounds, expanded: s.expanded }) : { nodes: [], edges: [] }),
-    [view, doc, s.sel2, bounds, s.expanded],
+    () => (view && doc ? graphFlow(view, doc, { selected: s.sel2, bounds, expanded: s.expanded, stepRole }) : { nodes: [], edges: [] }),
+    [view, doc, s.sel2, bounds, s.expanded, stepRole],
   );
   const flow = useMemo(() => ({ nodes: attach(built.nodes), edges: built.edges }), [built, attach]);
 
@@ -299,6 +353,7 @@ export function GraphCanvas() {
           graph_patch: {patch.fusion_groups.length} group(s){patch.unfuse.length ? `, ${patch.unfuse.length} unfuse` : ''}
         </span>
         {bounds.size ? <BoundLegend /> : null}
+        {view?.edges.some((e) => e.edge_kind === 'control') ? <EdgeLegend /> : null}
       </div>
       {loading ? <Loading label={s.graphView === 'lowered' ? 'Lowering graph…' : 'Applying graph_patch…'} /> : null}
       {error ? <ErrorBox>{error}</ErrorBox> : null}

@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { F, clone } from '../test/fixtures';
-import { foldedView, graphPositions, GROUP_HEADER, GROUP_PAD, moveGraphNode, NODE_H, NODE_W, resolvePositions, setGroupCollapsed, type FoldedView } from './graph';
+import { foldedView, graphPositions, GROUP_HEADER, GROUP_PAD, moveGraphNode, NODE_H, NODE_W, setGroupCollapsed, type FoldedView } from './graph';
+import { resolvePositions } from './placement';
 import type { GraphDoc } from './types';
 import denseGqa from '../../../configs/graphs/mini_dense_gqa.simgraph.json';
 import sparseMoe from '../../../configs/graphs/mini_sparse_moe.simgraph.json';

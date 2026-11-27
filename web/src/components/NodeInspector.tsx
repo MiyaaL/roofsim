@@ -1,6 +1,6 @@
 /** Canvas 2 side panel: details of the selected op (from the displayed graph). */
 import { useDocs, useStudio } from '../store/context';
-import { isSupernode, sharding, supernodeMembers } from '../model/graph';
+import { insertedExplanation, isSupernode, sharding, supernodeMembers } from '../model/graph';
 import { normalisePatch, restorePresetGroup } from '../model/patch';
 import type { GraphNode, TensorMeta } from '../model/types';
 import { Empty, Panel } from './common';
@@ -34,8 +34,14 @@ export function NodeDetails({ node }: { node: GraphNode }) {
   const { members: _m, internal_edges: _i, boundary_edges: _b, restore_index: _r, ...attrs } = (node.attributes ?? {}) as Record<string, unknown>;
   void _m; void _i; void _b; void _r;
   const shard = sharding(node);
+  const why = insertedExplanation(node);
   return (
     <div data-testid="node-details">
+      {why ? (
+        <p className="inserted-note" data-testid="inserted-explanation">
+          <span className="auto-badge">auto</span> {why}
+        </p>
+      ) : null}
       <table className="kv">
         <tbody>
           <tr><th scope="row">node_id</th><td>{node.node_id}</td></tr>

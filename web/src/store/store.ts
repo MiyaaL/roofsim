@@ -519,7 +519,14 @@ export function createStudioStore(deps: StudioDeps = {}): StudioStore {
       setCostMode: (costMode) => set({ costMode }),
       setScenario: (scenario) => set({ scenario }),
       setRole(role) {
-        set({ role });
+        // Issue #55: the canvas shows the step of the selected role, so follow the role with the
+        // results row too (same choice as after a run) — else Lowered (prefill) would be costed
+        // with the decode row and vice versa.
+        const sim = get().simulation;
+        const res = sim.data;
+        const cur = res?.summary[sim.rowIndex];
+        const next = res && role && cur?.role !== role ? res.summary.findIndex((r) => r.status === 'ok' && r.role === role) : -1;
+        set(next >= 0 ? { role, simulation: { ...sim, rowIndex: next } } : { role });
         if (get().graphView === 'lowered') void get().refreshLowered();
       },
       select1: (sel1) => set({ sel1 }),

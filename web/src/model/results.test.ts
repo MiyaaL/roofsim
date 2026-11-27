@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { F } from '../test/fixtures';
-import { boundMeta, fmtNum, nodeBounds, opsForRow, parseSweepValues, rooflinePoints, sortOps, sweepParams } from './results';
+import { boundMeta, fmtNum, nodeBounds, opsForRow, parseSweepValues, rooflinePoints, rowRole, sortOps, sweepParams, unbilledTag } from './results';
 
 const sim = F.simulate.body;
 
@@ -54,5 +54,16 @@ describe('result helpers', () => {
     expect(fmtNum(null)).toBe('—');
     expect(fmtNum(1234.5678)).toBe('1,234.568');
     expect(fmtNum(1e-6)).toBe('1.00e-6');
+  });
+});
+
+describe('unbilled nodes (issue #55)', () => {
+  it('unbilledTag names the billing role, else a generic fallback', () => {
+    expect(unbilledTag('prefill', 'decode')).toBe('billed on prefill');
+    expect(unbilledTag(null, 'decode')).toBe('not billed in this step');
+    expect(unbilledTag('decode', 'decode')).toBe('not billed in this step');
+    const sim = F.simulate.body;
+    expect(rowRole(sim, sim.summary.findIndex((r) => r.role === 'decode'))).toBe('decode');
+    expect(rowRole(sim, 99)).toBeNull();
   });
 });
