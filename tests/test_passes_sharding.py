@@ -323,7 +323,13 @@ class CollectiveInsertionTests(unittest.TestCase):
         self.assertEqual(p2p[0].attributes["parallelism"], "pp")
         vlm = lower_graph(fixture_graphs()["mini_vlm"], single_role_deployment(pp=4), "worker")
         p2p = collectives(vlm, "p2p")
-        self.assertEqual(len(p2p), 2)  # vit_layer -> (ungrouped), decoder -> head
+        # A group exit is a PP boundary, including the repeat=1 prefill-only
+        # phase blocks of #37 (vit_prefix, vision_aligner): 2 -> 4 boundaries.
+        self.assertEqual(len(p2p), 4)
+        self.assertEqual(
+            sorted(e.src for n in p2p for e in vlm.edges if e.dst == n.node_id),
+            ["aligner_norm", "dec_residual_2", "vit_patch_embed", "vit_residual_2"],
+        )
         self.assertTrue(all(n.attributes["count"] == 3 for n in p2p))
 
     def test_cp_inserts_all_gather_feeding_attention(self) -> None:

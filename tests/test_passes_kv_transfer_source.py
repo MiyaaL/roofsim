@@ -145,9 +145,13 @@ class IssueReproductionTests(unittest.TestCase):
                 self.assertEqual(pd_payload_bytes("mini_vlm", g, preset), MINI_VLM_KV_BYTES)
 
     def test_gated_payload_equals_ungated_payload(self) -> None:
-        base = im.graph("mini_vlm")
-        gated = gate_to_prefill(base, "vit_layer")
-        self.assertEqual(pd_payload_bytes("mini_vlm", gated), pd_payload_bytes("mini_vlm", base))
+        gated = im.graph("mini_vlm")  # vision groups prefill-only since #37
+        self.assertTrue(im.prefill_only_groups(gated))
+        ungated = SimGraph.from_dict(gated.to_dict())
+        for group in ungated.layer_groups:
+            group.active_in_phases = ["prefill", "decode"]
+        self.assertEqual(pd_payload_bytes("mini_vlm", gated), MINI_VLM_KV_BYTES)
+        self.assertEqual(pd_payload_bytes("mini_vlm", ungated), MINI_VLM_KV_BYTES)
 
 
 class SpecGraphSourceTests(unittest.TestCase):
@@ -249,8 +253,11 @@ class FixtureRegressionTests(unittest.TestCase):
 
         Lowerings are byte-identical to the pre-#47 rule except that, on P-D, a
         cache-less attention (``mini_mla_sparse.enc_swa_attn``, ``mini_vlm.vit_attn``)
-        is no longer a ``kv_source_nodes`` entry: ``kv_layers`` drops accordingly
-        and its control edge into the transfer disappears.  Nothing else moves.
+        is no longer a ``kv_source_nodes`` entry: ``kv_layers`` follows the new
+        sources and the control edges into the transfer follow them too.  Since
+        #37 gates ``mini_vlm``'s ViT to prefill, the legacy rule picked *only*
+        ``vit_attn`` there (the #47 defect), so the source is replaced by the
+        cache-declaring ``dec_gqa_attn`` rather than narrowed.  Nothing else moves.
         """
         graphs = im.MODELS
         combos = identical = 0
@@ -276,28 +283,44 @@ class FixtureRegressionTests(unittest.TestCase):
         by_id = {n.node_id: n for n in g.nodes}
         kv_old = next(n for n in old["nodes"] if n["op_type"] == "kv_transfer")
         kv_new = next(n for n in new["nodes"] if n["op_type"] == "kv_transfer")
-        dropped = set(kv_old["attributes"]["kv_source_nodes"]) - set(kv_new["attributes"]["kv_source_nodes"])
+        old_src = set(kv_old["attributes"]["kv_source_nodes"])
+        new_src = set(kv_new["attributes"]["kv_source_nodes"])
+        dropped, added = old_src - new_src, new_src - old_src
         self.assertTrue(dropped)
-        self.assertTrue(set(kv_new["attributes"]["kv_source_nodes"]) < set(kv_old["attributes"]["kv_source_nodes"]))
+        self.assertTrue(new_src)
         for nid in dropped:
             self.assertFalse(roofline.kv_cache_inputs(by_id[nid]), nid)
+        for nid in new_src:
+            self.assertTrue(roofline.kv_cache_inputs(by_id[nid]), nid)
         repeat = {lg.group_id: lg.repeat for lg in g.layer_groups}
         self.assertEqual(
-            kv_old["attributes"]["kv_layers"] - kv_new["attributes"]["kv_layers"],
-            sum(repeat[by_id[nid].layer_group_id] for nid in dropped),
+            kv_new["attributes"]["kv_layers"],
+            sum(repeat[by_id[nid].layer_group_id] for nid in new_src),
         )
         # normalise: undo the documented differences, then everything must match
         norm = copy.deepcopy(old)
         kv_norm = next(n for n in norm["nodes"] if n["op_type"] == "kv_transfer")
         kv_norm["attributes"]["kv_source_nodes"] = kv_new["attributes"]["kv_source_nodes"]
         kv_norm["attributes"]["kv_layers"] = kv_new["attributes"]["kv_layers"]
-        norm["edges"] = [
-            e for e in norm["edges"]
-            if not (e["src"] in dropped and e["dst"] == kv_old["node_id"] and e["edge_kind"] == "control")
-        ]
-        self.assertEqual(norm, new)
+
+        def control_into_kv(e: dict, srcs: set) -> bool:
+            return e["src"] in srcs and e["dst"] == kv_new["node_id"] and e["edge_kind"] == "control"
+
+        norm["edges"] = [e for e in norm["edges"] if not control_into_kv(e, dropped)]
+        norm_rest = [e for e in norm["edges"] if not control_into_kv(e, added)]
+        new_rest = [e for e in new["edges"] if not control_into_kv(e, added)]
+        self.assertEqual(
+            sorted(e["src"] for e in new["edges"] if control_into_kv(e, added)), sorted(added)
+        )
+        norm["edges"], new_cmp = norm_rest, {**new, "edges": new_rest}
+        self.assertEqual(norm, new_cmp)
 
     def test_fixture_pd_payload_bytes_unchanged(self) -> None:
+        """P-D payloads match the pre-#47 rule, except gated ``mini_vlm`` (#37).
+
+        With its ViT gated to prefill, the legacy rule shipped the cache-less
+        ``vit_attn`` (0 bytes, the #47 defect); the decoder cache is shipped now.
+        """
         for model, preset in itertools.product(im.MODELS, PRESETS):
             with self.subTest(model=model, preset=preset):
                 new = pd_payload_bytes(model, im.graph(model), preset)
@@ -306,7 +329,11 @@ class FixtureRegressionTests(unittest.TestCase):
                                            g=SimGraph.from_dict(im.graph(model).to_dict()))
                 old_kv = [o for o in im.iter_ops(old.op_results) if o.op_type == "kv_transfer"][0]
                 self.assertGreater(new, 0.0)
-                self.assertEqual(new, old_kv.comm_bytes)
+                if model == "mini_vlm":
+                    self.assertEqual(new, MINI_VLM_KV_BYTES)
+                    self.assertEqual(old_kv.comm_bytes, 0.0)
+                else:
+                    self.assertEqual(new, old_kv.comm_bytes)
 
 
 if __name__ == "__main__":
