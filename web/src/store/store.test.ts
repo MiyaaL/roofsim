@@ -222,6 +222,23 @@ describe('studio store', () => {
     expect(s().toasts).toHaveLength(0); // aborted run is not an error
   });
 
+  it('setRole follows with the results row of that role (issue #55)', async () => {
+    const { s } = setup();
+    await s().loadDefaultSamples();
+    await s().runSimulation();
+    const sum = s().simulation.data!.summary;
+    expect(sum[s().simulation.rowIndex]!.role).toBe('decode');
+    s().setRole('prefill');
+    expect(s().role).toBe('prefill');
+    expect(sum[s().simulation.rowIndex]!.role).toBe('prefill');
+    s().setRole('decode');
+    expect(sum[s().simulation.rowIndex]!.role).toBe('decode');
+    // A role without a row keeps the current row.
+    const before = s().simulation.rowIndex;
+    s().setRole('nope');
+    expect(s().simulation.rowIndex).toBe(before);
+  });
+
   it('cancelSimulation aborts the in-flight request without an error', async () => {
     const { s, calls } = setup({ 'POST /api/v1/simulate': () => new Promise(() => {}) });
     await s().loadDefaultSamples();

@@ -126,3 +126,17 @@ export function fmtNum(v: unknown, digits = 3): string {
   if (a !== 0 && (a >= 1e6 || a < 1e-3)) return v.toExponential(2);
   return v.toLocaleString('en-US', { maximumFractionDigits: digits });
 }
+
+/** Role of the simulated row `rowIndex` (`null` when unknown). */
+export function rowRole(res: SimulateResult, rowIndex: number): string | null {
+  return res.summary[rowIndex]?.role ?? null;
+}
+
+/**
+ * Short tag for a visible node that has no cost row in the selected step
+ * (issue #55), e.g. `pd_kv_transfer` under decode: it is billed on its
+ * `src_role` (`billed on prefill`); otherwise `not billed in this step`.
+ */
+export function unbilledTag(billingRole: string | null | undefined, stepRole: string | null): string {
+  return billingRole && billingRole !== stepRole ? `billed on ${billingRole}` : 'not billed in this step';
+}

@@ -143,6 +143,75 @@ describe('Studio shell', () => {
     expect(within(sn).getByTestId('supernode-members')).toHaveTextContent('topk_router');
   });
 
+  it('Lowered view: pd_kv_transfer is muted with "billed on prefill" under decode, bound under prefill; auto badge, inspector note, dashed control edge (#55)', async () => {
+    const user = userEvent.setup();
+    const { store } = await loaded();
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    await waitFor(() => expect(store.getState().simulation.status).toBe('ok'));
+    const sim = F.simulate.body;
+    const decodeRow = sim.summary.findIndex((r) => r.role === 'decode');
+    const prefillRow = sim.summary.findIndex((r) => r.role === 'prefill');
+    expect(store.getState().simulation.rowIndex).toBe(decodeRow);
+    const canvas = await openGraph(user);
+    await user.click(within(canvas).getByRole('radio', { name: /Lowered \(decode\)/ }));
+    await waitFor(() => expect(canvas.querySelector('[data-node-id="pd_kv_transfer"]')).not.toBeNull());
+    const kv = () => canvas.querySelector('[data-node-id="pd_kv_transfer"]') as HTMLElement;
+
+    // Decode step: no cost row → muted, with a text tag (not colour only), still visible.
+    expect(opsForRow(sim, sim.summary[decodeRow]!).some((o) => o.node_id === 'pd_kv_transfer')).toBe(false);
+    expect(kv()).toHaveClass('unbilled');
+    expect(kv().dataset.unbilled).toBe('true');
+    expect(within(kv()).getByTestId('unbilled-tag')).toHaveTextContent('billed on prefill');
+    expect(within(kv()).queryByTestId('bound-tag')).toBeNull();
+    // Auto-inserted marker and roles.
+    expect(within(kv()).getByTestId('auto-badge')).toHaveTextContent('auto');
+    expect(within(kv()).getByTestId('transfer-roles')).toHaveTextContent('prefill → decode');
+    // Billed nodes of the same step are not muted and carry no auto badge.
+    const attn = canvas.querySelector('[data-node-id="dec_gqa_attn"]') as HTMLElement;
+    expect(attn).not.toHaveClass('unbilled');
+    expect(within(attn).queryByTestId('auto-badge')).toBeNull();
+    expect(within(attn).getByTestId('bound-tag')).toBeInTheDocument();
+
+    // Control edge is dashed and the legend explains it.
+    const ctrl = canvas.querySelector('.react-flow__edge.kind-control') as HTMLElement;
+    expect(ctrl).not.toBeNull();
+    expect(ctrl.querySelector('path.react-flow__edge-path')!.getAttribute('style') ?? '').toMatch(/stroke-dasharray/);
+    expect(canvas.querySelector('.react-flow__edge.kind-tensor path.react-flow__edge-path')!.getAttribute('style') ?? '').not.toMatch(/stroke-dasharray/);
+    expect(within(canvas).getByTestId('edge-legend')).toHaveTextContent('control');
+    expect(within(canvas).getByTestId('edge-legend')).toHaveTextContent('tensor');
+
+    // Prefill step (the billing role): normal bound tag and time, no muted state.
+    act(() => store.getState().setRowIndex(prefillRow));
+    const billed = opsForRow(sim, sim.summary[prefillRow]!).find((o) => o.node_id === 'pd_kv_transfer')!;
+    await waitFor(() => expect(kv()).not.toHaveClass('unbilled'));
+    expect(within(kv()).queryByTestId('unbilled-tag')).toBeNull();
+    expect(within(kv()).getByTestId('bound-tag')).toHaveTextContent(`${boundMeta(billed.bound_type).label} · ${fmtNum(billed.t_total_ms)} ms`);
+    expect(within(kv()).getByTestId('auto-badge')).toBeInTheDocument();
+
+    // Node inspector: one-line plain-language explanation at the top.
+    act(() => store.getState().select2(['pd_kv_transfer']));
+    const details = await screen.findByTestId('node-details');
+    const note = within(details).getByTestId('inserted-explanation');
+    expect(note).toHaveTextContent('Inserted by the sharding pass: KV-cache hand-off from prefill to decode.');
+    expect(details.firstElementChild).toBe(note);
+    // A source-graph node gets no such note.
+    act(() => store.getState().select2(['dec_gqa_attn']));
+    await waitFor(() => expect(screen.getByTestId('node-details')).toHaveTextContent('dec_gqa_attn'));
+    expect(screen.queryByTestId('inserted-explanation')).toBeNull();
+  });
+
+  it('Source view without a simulation shows no muted nodes; its own control edges are dashed with a legend (#55)', async () => {
+    const user = userEvent.setup();
+    await loaded();
+    const canvas = await openGraph(user);
+    await waitFor(() => expect(within(canvas).getAllByTestId('graph-node').length).toBe(F.sampleGraph.body.nodes.length));
+    expect(canvas.querySelectorAll('.gnode.unbilled')).toHaveLength(0);
+    expect(within(canvas).queryAllByTestId('auto-badge')).toHaveLength(0);
+    // The sample graph has a control edge of its own: same dashed style and legend.
+    await waitFor(() => expect(canvas.querySelectorAll('.react-flow__edge.kind-control')).toHaveLength(F.sampleGraph.body.edges.filter((e) => e.edge_kind === 'control').length));
+    expect(within(canvas).getByTestId('edge-legend')).toHaveTextContent('control');
+  });
+
   it('run simulation → bound colouring on Canvas 2 and inspector values match the fixture', async () => {
     const user = userEvent.setup();
     const { store } = await loaded();

@@ -113,39 +113,6 @@ export function structureKey(g: GraphDoc): string {
 }
 
 /**
- * Positions for the nodes of `view` (the source graph, an API patch preview or
- * a lowered graph), anchored on the editable `doc` graph so that layout edits
- * persist in the document:
- *  - nodes present in `doc` use their `doc` position;
- *  - fused supernodes use their top-most member's position;
- *  - other API-created nodes (e.g. kv_transfer) go on a row below the graph.
- */
-export function resolvePositions(view: GraphDoc, doc: GraphDoc): Map<string, XY> {
-  const docPos = graphPositions(doc);
-  if (view === doc) return docPos;
-  const out = new Map<string, XY>();
-  const extras: string[] = [];
-  for (const n of view.nodes) {
-    const p = docPos.get(n.node_id);
-    if (p) {
-      out.set(n.node_id, p);
-      continue;
-    }
-    const memberPos = supernodeMembers(n)
-      .map((m) => docPos.get(m.node_id))
-      .filter((q): q is XY => !!q)
-      .sort((a, b) => a.y - b.y || a.x - b.x);
-    if (memberPos.length) out.set(n.node_id, memberPos[0]!);
-    else extras.push(n.node_id);
-  }
-  const all = [...docPos.values()];
-  const baseY = (all.length ? Math.max(...all.map((p) => p.y)) : 0) + NODE_H + 90;
-  const baseX = all.length ? Math.min(...all.map((p) => p.x)) : 60;
-  extras.forEach((id, i) => out.set(id, { x: baseX + i * (NODE_W + 40), y: baseY }));
-  return out;
-}
-
-/**
  * Fold the graph by `layer_groups`: one container per group (with its
  * `repeat`), nodes positioned inside. A collapsed group (`ui_layout.collapsed`)
  * becomes a single card and edges into/out of its members are re-targeted to it.
@@ -298,4 +265,39 @@ export function suggestGroupId(memberIds: readonly string[], taken: Iterable<str
   const set = new Set(taken);
   if (!set.has(base)) return base;
   for (let i = 2; ; i += 1) if (!set.has(`${base}_${i}`)) return `${base}_${i}`;
+}
+
+/** Pass that inserted the node (`execution.sharding.inserted_by`), if any (issue #55). */
+export function insertedBy(n: GraphNode): string | undefined {
+  const s = sharding(n)?.inserted_by;
+  return typeof s === 'string' && s ? s : undefined;
+}
+
+/** `src_role → dst_role` of a P-D transfer node, when both are recorded. */
+export function transferRoles(n: GraphNode): { src: string; dst: string } | undefined {
+  const src = n.attributes?.src_role;
+  const dst = n.attributes?.dst_role;
+  return typeof src === 'string' && typeof dst === 'string' ? { src, dst } : undefined;
+}
+
+const PASS_LABEL: Record<string, string> = { parallelism_sharding_pass: 'the sharding pass' };
+
+/**
+ * One-line plain-language explanation of an auto-inserted node, for the Node
+ * inspector (issue #55). `undefined` for nodes that come from the source graph.
+ */
+export function insertedExplanation(n: GraphNode): string | undefined {
+  const by = insertedBy(n);
+  if (!by) return undefined;
+  const who = PASS_LABEL[by] ?? by;
+  const roles = transferRoles(n);
+  if (n.op_type === 'kv_transfer') return `Inserted by ${who}: KV-cache hand-off from ${roles?.src ?? 'one role'} to ${roles?.dst ?? 'another'}${roles ? '' : ' role'}.`;
+  if (n.op_type === 'collective') {
+    const a = n.attributes ?? {};
+    const kind = typeof a.collective_kind === 'string' ? a.collective_kind.replace(/_/g, '-') : 'collective';
+    const par = typeof a.parallelism === 'string' ? `${a.parallelism.toUpperCase()} ` : '';
+    const size = typeof a.group_size === 'number' ? ` across ${a.group_size} ranks` : '';
+    return `Inserted by ${who}: ${par}${kind}${size}; not part of the source graph.`;
+  }
+  return `Inserted by ${who}; not part of the source graph.`;
 }
