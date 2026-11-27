@@ -70,6 +70,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from roofsim.ir.kv_cache import kv_cache_inputs
 from roofsim.ir.simgraph import OpType, SimEdge, SimGraph, SimNode, TensorMeta
 from roofsim.passes._graph import (
     DATA_EDGE_KINDS,
@@ -656,6 +657,33 @@ def _pd_roles(deployment: Mapping[str, Any]) -> tuple[str, str]:
     return src, dst
 
 
+def _declares_kv_cache(node: SimNode) -> bool:
+    """True if ``node`` (or, for a fused supernode, a member attention) declares a KV cache."""
+    members = member_dicts(node)
+    if members:
+        return any(
+            m.get("op_type") == "attention" and kv_cache_inputs(SimNode.from_dict(m))
+            for m in members
+        )
+    return node.op_type is OpType.ATTENTION and bool(kv_cache_inputs(node))
+
+
+def _kv_source_nodes(graph: SimGraph) -> list[SimNode]:
+    """Prefill-side attention nodes whose KV cache the P->D transfer carries.
+
+    Candidates are restricted to attention nodes that declare a KV cache
+    (:func:`roofsim.ir.kv_cache.kv_cache_inputs`) so a cache-less prefill-only
+    attention (e.g. a vision encoder) cannot hijack the choice; when no
+    attention declares a cache every attention is a candidate.  Within the
+    candidates prefill-only attention is preferred (an encoder whose cache the
+    decoder reuses), else any attention active in prefill.
+    """
+    attn = [n for n in graph.nodes if _has_ops(n, frozenset({"attention"}))]
+    attn = [n for n in attn if _declares_kv_cache(n)] or attn
+    prefill_only = [n for n in attn if _phase_side(graph, n) == {"prefill"}]
+    return prefill_only or [n for n in attn if "prefill" in _phase_side(graph, n)]
+
+
 def _ensure_kv_transfer(graph: SimGraph, deployment: Mapping[str, Any], pass_name: str) -> None:
     kv_cache = deployment.get("kv_cache") or {}
     pd = kv_cache.get("pd_transfer") or {}
@@ -675,9 +703,7 @@ def _ensure_kv_transfer(graph: SimGraph, deployment: Mapping[str, Any], pass_nam
                 if m.get("op_type") == "kv_transfer":
                     m.setdefault("attributes", {}).update(annotation)
         return
-    attn = [n for n in graph.nodes if _has_ops(n, frozenset({"attention"}))]
-    prefill_only = [n for n in attn if _phase_side(graph, n) == {"prefill"}]
-    sources = prefill_only or [n for n in attn if "prefill" in _phase_side(graph, n)]
+    sources = _kv_source_nodes(graph)
     if not sources:
         return
     groups = graph.get_layer_group_map()
