@@ -117,19 +117,26 @@ class TestParallelismInvariants(unittest.TestCase):
     def test_pd_prefill_role_bills_the_kv_transfer(self) -> None:
         """P-D disaggregation ships the prefill KV cache to the decode pool.
 
-        The prefill role pays for it: alpha always, plus the declared KV bytes
-        (payload > 0 only for models that declare a KV cache, see #38).
+        The prefill role pays for it: alpha plus a non-zero payload equal to the
+        KV cache the decode pool then holds (every fixture declares one, #38).
+        The payload never exceeds the prefill role's own KV footprint, which may
+        be larger: ``mini_mla_sparse`` ships only the prefill-only encoder cache
+        that its decoder reuses through the ``kv_share`` edge.
         """
+        for model in im.MODELS:
+            self.assertTrue(im.declares_kv_cache(im.graph(model)), model)
         for model, chip in itertools.product(im.MODELS, im.CHIPS):
             for preset in im.PRESETS:
                 r = im.simulate_cell(model, chip, "P-D", "prefill", preset=preset)
+                same = {k: r.bindings[k] for k in ("B", "S_ctx")}  # same sequences, decode side
+                dec = im.simulate_cell(model, chip, "P-D", "decode", preset=preset, **same)
                 kv = [op for op in im.iter_ops(r.op_results) if op.op_type == "kv_transfer"]
                 with self.subTest(model=model, chip=chip, preset=preset):
                     self.assertEqual(len(kv), 1)
                     self.assertGreater(kv[0].t_comm_ms, 0.0)
-                    self.assertTrue(_close(kv[0].comm_bytes, r.hbm_breakdown_gb["kv_cache"] * 1e9))
-                    if im.declares_kv_cache(im.graph(model)):
-                        self.assertGreater(kv[0].comm_bytes, 0.0)
+                    self.assertGreater(kv[0].comm_bytes, 0.0)
+                    self.assertTrue(_close(kv[0].comm_bytes, dec.hbm_breakdown_gb["kv_cache"] * 1e9))
+                    self.assertTrue(_le(kv[0].comm_bytes, r.hbm_breakdown_gb["kv_cache"] * 1e9))
 
     def test_pd_decode_role_excludes_prefill_only_work(self) -> None:
         """The decode pool never runs prefill-only layer groups, never re-bills the KV hand-off.

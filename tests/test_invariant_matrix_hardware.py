@@ -264,7 +264,7 @@ class TestMonotonicityInvariants(unittest.TestCase):
                     for lo, hi in itertools.pairwise(steps):
                         self.assertTrue(_le(lo, hi), steps)
                 strict[axis] += steps[-1] > steps[0] * (1 + 1e-6)
-                if axis == "S_ctx" and phase == "decode" and im.declares_kv_cache(im.graph(model)):
+                if axis == "S_ctx" and phase == "decode":  # every fixture declares a KV cache (#38)
                     with self.subTest(model=model, chip=chip, strategy=strategy, live="S_ctx"):
                         self.assertGreater(steps[-1], steps[0])  # KV reads grow with context
         self.assertEqual([a for a, n in strict.items() if n == 0], [], "an axis never mattered")

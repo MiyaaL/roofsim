@@ -30,12 +30,19 @@ for _p in (str(SRC), str(TESTS)):
 
 from fixtures import hardware_matrix, parallelism_matrix  # noqa: E402
 from fixtures import models as fixtures  # noqa: E402
+from roofsim.cost.roofline import kv_cache_inputs, node_kv_cache_bytes  # noqa: E402
 from roofsim.hardware.topology import ClusterTopology  # noqa: E402
-from roofsim.ir.simgraph import OpType, SimGraph  # noqa: E402
+from roofsim.ir.simgraph import OpType, SimGraph, evaluate_dimension  # noqa: E402
 
 SCHEMA_PATH = ROOT / "schemas" / "simgraph.schema.json"
 CLUSTER_SCHEMA_PATH = ROOT / "schemas" / "cluster_hardware.schema.json"
 DEPLOYMENT_SCHEMA_PATH = ROOT / "schemas" / "deployment.schema.json"
+
+
+#: Fixtures whose KV-cache feature width is known not to match their attention
+#: attributes.  ``mini_dense_gqa`` caches the fused QKV width (3072) instead of
+#: ``2 * num_kv_heads * head_dim`` (1024) -- tracked by Issue #41.
+KV_WIDTH_KNOWN_GAPS = frozenset({"mini_dense_gqa"})
 
 
 class TestStructuralMatrixGraphs(unittest.TestCase):
@@ -176,6 +183,47 @@ class TestStructuralMatrixGraphs(unittest.TestCase):
             if e.edge_kind == "kv_share"
         ]
         self.assertEqual(mla_edges, [("enc_mla_attn", "dec_mla_attn")])
+
+    def test_decoder_attention_declares_kv_cache(self) -> None:
+        """Every causal GQA / MLA attention declares a ``[B, S_ctx, F]`` KV cache (#38).
+
+        ``F`` matches the attention attributes: ``2 * num_kv_heads * head_dim``
+        for GQA (K and V), ``kv_lora_rank + qk_rope_head_dim`` for the MLA
+        latent cache.  Bidirectional ViT / sliding-window encoder branches are
+        exempt.  The declared bytes scale linearly with ``S_ctx``.
+        """
+        for name, graph in self.graphs.items():
+            attn = [
+                n for n in graph.nodes
+                if n.op_type is OpType.ATTENTION and n.attributes.get("attention_kind") in {"gqa", "mla"}
+            ]
+            self.assertTrue(attn, name)
+            ints = {k: v for k, v in graph.symbolic_dims.items() if isinstance(v, int)}
+            for node in attn:
+                caches = kv_cache_inputs(node)
+                with self.subTest(model=name, node=node.node_id):
+                    self.assertEqual(len(caches), 1)
+                    cache = caches[0]
+                    self.assertEqual(cache.shape[:2], ["B", "S_ctx"])
+                    self.assertEqual(len(cache.shape), 3)
+                    a = node.attributes
+                    if a["attention_kind"] == "gqa":
+                        feature = 2 * a["num_kv_heads"] * a["head_dim"]
+                    else:
+                        feature = a["kv_lora_rank"] + a["qk_rope_head_dim"]
+                    if name not in KV_WIDTH_KNOWN_GAPS:
+                        self.assertEqual(evaluate_dimension(cache.shape[2], ints), feature)
+                    one = node_kv_cache_bytes(node, {**ints, "B": 2, "S_ctx": 1024})
+                    two = node_kv_cache_bytes(node, {**ints, "B": 2, "S_ctx": 2048})
+                    self.assertGreater(one, 0.0)
+                    self.assertEqual(two, 2 * one)
+
+        # MLA: the decoder reads the encoder's latent cache through the kv_share edge.
+        mla = self.graphs["mini_mla_sparse"]
+        share = [e.tensor_name for e in mla.edges if e.edge_kind == "kv_share"]
+        by_id = {n.node_id: n for n in mla.nodes}
+        for nid in ("enc_mla_attn", "dec_mla_attn"):
+            self.assertEqual([t.name for t in kv_cache_inputs(by_id[nid])], share)
 
     def test_attention_attributes_are_canonical(self) -> None:
         kinds = set()

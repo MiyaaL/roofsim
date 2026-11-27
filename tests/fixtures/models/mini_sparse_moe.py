@@ -96,7 +96,7 @@ def build_simgraph() -> SimGraph:
                 op_type=OpType.ATTENTION,
                 layer_group_id="decoder_layer",
                 name="gqa_attention",
-                inputs=[_tensor("qkv", ["M", qkv])],
+                inputs=[_tensor("qkv", ["M", qkv]), _tensor("kv_cache", ["B", "S_ctx", "KV_DIM"])],
                 outputs=[_tensor("attn_out", ["M", h])],
                 attributes={
                     "attention_kind": "gqa",
@@ -305,6 +305,7 @@ def build_simgraph() -> SimGraph:
         "S_ctx": "S_ctx",
         "H": 2048,
         "QKV_DIM": 3072,
+        "KV_DIM": 1024,  # 2 (K, V) * num_kv_heads (4) * head_dim (128)
         "V": 32000,
         "N_ROUTED_EXPERTS": 8,
         "TOP_K": 2,

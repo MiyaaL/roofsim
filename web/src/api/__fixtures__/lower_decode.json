@@ -16,6 +16,7 @@
     "S_ctx": "S_ctx",
     "H": 2048,
     "QKV_DIM": 3072,
+    "KV_DIM": 1024,
     "V": 32000,
     "N_ROUTED_EXPERTS": 8,
     "TOP_K": 2,
@@ -212,6 +213,15 @@
        "shape": [
         "M",
         "QKV_DIM"
+       ],
+       "dtype": "bf16"
+      },
+      {
+       "name": "kv_cache",
+       "shape": [
+        "B",
+        "S_ctx",
+        "KV_DIM"
        ],
        "dtype": "bf16"
       }
