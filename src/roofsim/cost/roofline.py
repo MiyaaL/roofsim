@@ -79,6 +79,7 @@ from typing import Any
 
 from roofsim.cost.calibration import COST_MODES, MODE_CALIBRATED, MODE_IDEAL, resolve_efficiency
 from roofsim.hardware.topology import ClusterTopology, FabricRoute, RankPlacement
+from roofsim.ir.kv_cache import kv_cache_inputs
 from roofsim.ir.simgraph import (
     OpType,
     SimGraph,
@@ -228,21 +229,6 @@ def _attr_number(value: Any, b: Mapping[str, int], where: str) -> float:
     if isinstance(value, str):
         return float(evaluate_shape_expr(value, b))
     raise ValueError(f"{where} must be a number or expression, got {value!r}")
-
-
-def kv_cache_inputs(node: SimNode) -> list[TensorMeta]:
-    """KV-cache tensors declared on an attention node.
-
-    ``attributes["kv_cache_inputs"]`` (list of input names) wins; otherwise any
-    input with >= 3 dimensions is a KV cache (canonical ``[batch, seq, ...,
-    feature]`` cache layout, while in-step activations are token-flattened
-    ``[rows, feature]``).
-    """
-    names = node.attributes.get("kv_cache_inputs")
-    if isinstance(names, (list, tuple)):
-        wanted = {str(n) for n in names}
-        return [t for t in node.inputs if t.name in wanted]
-    return [t for t in node.inputs[1:] if len(t.shape) >= 3]
 
 
 def _attention_flops(node: SimNode, b: Mapping[str, int]) -> float:
