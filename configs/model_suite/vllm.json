@@ -1,0 +1,340 @@
+{
+  "schema": "roofsim.model_suite/v1",
+  "framework": "vllm",
+  "description": "vLLM production model families, same reduced HuggingFace configs as the SGLang manifest. The harness (tests/model_suite/vllm_harness.py) is import-gated: it runs only where `vllm` is importable. vLLM is NOT installed in the shared sglang-v41 environment, so these families have never been captured; see docs/MODEL_SUITE.md.",
+  "tested_with": {},
+  "verified": false,
+  "capture": {
+    "dynamic_dims": {
+      "input_ids": {
+        "0": "B",
+        "1": "S_new"
+      },
+      "kv_context": {
+        "0": "B",
+        "1": "S_ctx"
+      }
+    },
+    "example_sizes": {
+      "B": 2,
+      "S_new": 3,
+      "S_ctx": 5
+    },
+    "phases": [
+      "prefill",
+      "decode"
+    ],
+    "fold_min_block_size": 4
+  },
+  "simulation": {
+    "chips": [
+      "B300",
+      "H200"
+    ],
+    "presets": [
+      "none",
+      "vllm_default",
+      "deepep_unfused",
+      "sglang_megamoe"
+    ],
+    "strategies": [
+      "colocated_tp1",
+      "TP",
+      "EP",
+      "P-D"
+    ],
+    "points": {
+      "prefill": {
+        "B": 1,
+        "S_new": 1024,
+        "S_ctx": 1024
+      },
+      "decode": {
+        "B": 8,
+        "S_new": 1,
+        "S_ctx": 1024
+      }
+    }
+  },
+  "families": [
+    {
+      "id": "llama_dense_gqa",
+      "structure": "dense_gqa",
+      "model_class": "LlamaForCausalLM",
+      "notes": "Llama-3 style dense decoder: GQA (8 q / 2 kv heads), SwiGLU MLP, untied lm_head.",
+      "config": {
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "model_type": "llama",
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 500000.0,
+        "hidden_act": "silu",
+        "tie_word_embeddings": false,
+        "torch_dtype": "bfloat16"
+      },
+      "expected": {
+        "num_layers": 3,
+        "attention_kind": "gqa",
+        "num_q_heads": 8,
+        "num_kv_heads": 2,
+        "op_types": [
+          "embedding",
+          "norm",
+          "gemm",
+          "attention",
+          "activation",
+          "elementwise",
+          "lm_head"
+        ],
+        "moe": false
+      },
+      "unmapped_allow_list": {}
+    },
+    {
+      "id": "qwen2_dense_gqa_tied",
+      "structure": "dense_gqa",
+      "model_class": "Qwen2ForCausalLM",
+      "notes": "Qwen2 style dense decoder: GQA with QKV bias, tied input/output embeddings.",
+      "config": {
+        "architectures": [
+          "Qwen2ForCausalLM"
+        ],
+        "model_type": "qwen2",
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000.0,
+        "hidden_act": "silu",
+        "tie_word_embeddings": true,
+        "torch_dtype": "bfloat16"
+      },
+      "expected": {
+        "num_layers": 3,
+        "attention_kind": "gqa",
+        "num_q_heads": 8,
+        "num_kv_heads": 2,
+        "op_types": [
+          "embedding",
+          "norm",
+          "gemm",
+          "attention",
+          "activation",
+          "elementwise",
+          "lm_head"
+        ],
+        "moe": false,
+        "tied_embeddings": true
+      },
+      "unmapped_allow_list": {}
+    },
+    {
+      "id": "mixtral_sparse_moe",
+      "structure": "sparse_moe",
+      "model_class": "MixtralForCausalLM",
+      "notes": "Mixtral style sparse MoE: every layer routes to 2 of 8 experts, no shared expert.",
+      "config": {
+        "architectures": [
+          "MixtralForCausalLM"
+        ],
+        "model_type": "mixtral",
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "num_local_experts": 8,
+        "num_experts_per_tok": 2,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 1000000.0,
+        "hidden_act": "silu",
+        "tie_word_embeddings": false,
+        "torch_dtype": "bfloat16"
+      },
+      "expected": {
+        "num_layers": 3,
+        "attention_kind": "gqa",
+        "num_q_heads": 8,
+        "num_kv_heads": 2,
+        "op_types": [
+          "embedding",
+          "norm",
+          "gemm",
+          "attention",
+          "moe_router",
+          "moe_fused",
+          "lm_head"
+        ],
+        "moe": true,
+        "top_k": 2,
+        "n_experts": 8
+      },
+      "unmapped_allow_list": {}
+    },
+    {
+      "id": "qwen3_moe_sparse_moe",
+      "structure": "sparse_moe",
+      "model_class": "Qwen3MoeForCausalLM",
+      "notes": "Qwen3-MoE style: per-head q/k RMSNorm, 2 of 8 fine-grained experts in every layer.",
+      "config": {
+        "architectures": [
+          "Qwen3MoeForCausalLM"
+        ],
+        "model_type": "qwen3_moe",
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "moe_intermediate_size": 128,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "decoder_sparse_step": 1,
+        "mlp_only_layers": [],
+        "norm_topk_prob": true,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000.0,
+        "hidden_act": "silu",
+        "tie_word_embeddings": false,
+        "torch_dtype": "bfloat16"
+      },
+      "expected": {
+        "num_layers": 3,
+        "attention_kind": "gqa",
+        "num_q_heads": 8,
+        "num_kv_heads": 2,
+        "op_types": [
+          "embedding",
+          "norm",
+          "gemm",
+          "attention",
+          "moe_router",
+          "moe_fused",
+          "lm_head"
+        ],
+        "moe": true,
+        "top_k": 2,
+        "n_experts": 8
+      },
+      "unmapped_allow_list": {}
+    },
+    {
+      "id": "deepseek_v3_mla_moe",
+      "structure": "mla_moe",
+      "model_class": "DeepseekV3ForCausalLM",
+      "notes": "DeepSeek-V3 style: MLA latent KV cache, first layer dense then MoE with 1 shared expert and noaux_tc grouped routing.",
+      "config": {
+        "architectures": [
+          "DeepseekV3ForCausalLM"
+        ],
+        "model_type": "deepseek_v3",
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "moe_intermediate_size": 128,
+        "num_hidden_layers": 4,
+        "first_k_dense_replace": 1,
+        "moe_layer_freq": 1,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "q_lora_rank": 96,
+        "kv_lora_rank": 64,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 16,
+        "v_head_dim": 32,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "topk_method": "noaux_tc",
+        "n_group": 2,
+        "topk_group": 1,
+        "scoring_func": "sigmoid",
+        "norm_topk_prob": true,
+        "routed_scaling_factor": 2.5,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 10000,
+        "hidden_act": "silu",
+        "tie_word_embeddings": false,
+        "rope_scaling": {
+          "type": "yarn",
+          "factor": 40.0,
+          "original_max_position_embeddings": 4096,
+          "beta_fast": 32,
+          "beta_slow": 1,
+          "mscale": 1.0,
+          "mscale_all_dim": 1.0
+        },
+        "torch_dtype": "bfloat16"
+      },
+      "expected": {
+        "num_layers": 4,
+        "repeated_layers": 3,
+        "attention_kind": {
+          "prefill": "mha",
+          "decode": "mla"
+        },
+        "num_q_heads": 8,
+        "op_types": [
+          "embedding",
+          "norm",
+          "gemm",
+          "attention",
+          "moe_router",
+          "moe_fused",
+          "lm_head"
+        ],
+        "moe": true,
+        "top_k": 2,
+        "n_experts": 8
+      },
+      "unmapped_allow_list": {}
+    }
+  ],
+  "scaling_check": {
+    "family": "llama_dense_gqa",
+    "full_config_overrides": {
+      "hidden_size": 4096,
+      "intermediate_size": 14336,
+      "num_hidden_layers": 32,
+      "num_attention_heads": 32,
+      "num_key_value_heads": 8,
+      "head_dim": 128,
+      "vocab_size": 128256
+    },
+    "reduced_config_overrides": {
+      "hidden_size": 1024,
+      "intermediate_size": 3584,
+      "num_hidden_layers": 3,
+      "num_attention_heads": 8,
+      "num_key_value_heads": 2,
+      "head_dim": 128,
+      "vocab_size": 1024
+    }
+  },
+  "not_supported": [
+    {
+      "family": "all",
+      "reason": "vLLM is not installed locally; installing it into the shared sglang-v41 environment is out of scope (needs an isolated environment, Agent A decision)."
+    }
+  ]
+}

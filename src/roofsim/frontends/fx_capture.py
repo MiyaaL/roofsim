@@ -18,6 +18,19 @@ Pipeline
    :class:`~roofsim.frontends.op_registry.CanonicalOpRegistry`.  Skipped ops
    (views, reshapes, getitem, ...) are bypassed in the data-flow edges;
    parameters/buffers consumed by an op become that node's ``weights``.
+
+   * Transparent higher-order wrappers (``wrap_with_autocast``,
+     ``wrap_with_set_grad_enabled``, ``wrap``) are inlined first, so the ops
+     in their bodies are mapped like any other op.
+   * Calls of modules matched by a ``module::<python.module>.<Class>`` rule
+     are collapsed into one node each (:mod:`roofsim.frontends.module_scopes`).
+   * Attribute aliases of one tensor (``layers.0.rope.cache`` and
+     ``layers.1.rope.cache`` pointing at the same view) are one key.
+     Non-persistent buffers (rotary caches, ``inv_freq``) are *constants*:
+     derived tables attached to no node.  Non-parameter views of a read parameter are
+     inputs tied to it (capacity counted once per storage); other lifted
+     tensors (weights re-laid-out at load time) are *derived weights*.  See
+     ``_Converter._classify_weights``.
 3. Optionally, structurally repeated blocks are folded into ``LayerGroup``s
    (:mod:`roofsim.frontends.layer_folding`).
 """
@@ -32,6 +45,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from roofsim.frontends.layer_folding import fold_repeated_blocks
+from roofsim.frontends.module_scopes import (
+    ModuleScope,
+    ScopeEntry,
+    look_through,
+    parse_module_stack,
+    peel_prologue,
+    plan_collapse,
+)
 from roofsim.frontends.op_registry import CanonicalOpRegistry, OpMappingRule, default_registry
 from roofsim.ir.simgraph import (
     DTYPE_DEFAULT_BYTES,
@@ -76,6 +97,15 @@ class CaptureReport:
     num_skipped: int = 0
     op_counts: dict[str, int] = field(default_factory=dict)
     unmapped_ops: dict[str, int] = field(default_factory=dict)
+    skipped_ops: dict[str, int] = field(default_factory=dict)
+    module_scopes: dict[str, int] = field(default_factory=dict)
+    num_collapsed: int = 0
+    inlined_wrappers: dict[str, int] = field(default_factory=dict)
+    constants: list[str] = field(default_factory=list)
+    aliased_weights: dict[str, str] = field(default_factory=dict)
+    derived_weights: dict[str, float] = field(default_factory=dict)
+    derived_from: dict[str, str] = field(default_factory=dict)
+    unread_weights: dict[str, float] = field(default_factory=dict)
     symbolic_dims: list[str] = field(default_factory=list)
     folded_groups: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -88,6 +118,15 @@ class CaptureReport:
             "num_skipped": self.num_skipped,
             "op_counts": dict(sorted(self.op_counts.items())),
             "unmapped_ops": dict(sorted(self.unmapped_ops.items())),
+            "skipped_ops": dict(sorted(self.skipped_ops.items())),
+            "module_scopes": dict(sorted(self.module_scopes.items())),
+            "num_collapsed": self.num_collapsed,
+            "inlined_wrappers": dict(sorted(self.inlined_wrappers.items())),
+            "constants": list(self.constants),
+            "aliased_weights": dict(self.aliased_weights),
+            "derived_weights": dict(self.derived_weights),
+            "derived_from": dict(self.derived_from),
+            "unread_weights": dict(self.unread_weights),
             "symbolic_dims": list(self.symbolic_dims),
             "folded_groups": list(self.folded_groups),
             "warnings": list(self.warnings),
@@ -112,6 +151,14 @@ class FxOpContext:
     outputs: list[TensorMeta]
     args: list[Any]
     kwargs: dict[str, Any]
+    #: Positional tensor arguments as TensorMeta (``None`` for non-tensors), not
+    #: deduplicated: ``sdpa(q, kv, kv)`` yields three entries while ``inputs``
+    #: lists each distinct tensor once.
+    arg_tensors: list[TensorMeta | None] = field(default_factory=list)
+    #: Set for collapsed module scopes: the module path / class and member FX nodes.
+    module_path: str = ""
+    module_class: str = ""
+    members: list[Any] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -255,6 +302,97 @@ class _SymbolPrinter:
         return text if (expr.is_Atom or text.startswith("(")) else f"({text})"
 
 
+#: Ops that only change dtype / layout of one tensor (looked through by scope splitting).
+_CAST_OPS = frozenset({
+    "aten::to", "aten::_to_copy", "aten::type_as", "aten::float", "aten::half",
+    "aten::bfloat16", "aten::contiguous", "aten::clone",
+})
+
+#: Higher-order ops that only wrap a body in a context manager; inlined before mapping.
+TRANSPARENT_WRAPPERS = frozenset({"wrap_with_autocast", "wrap_with_set_grad_enabled", "wrap"})
+
+
+def _hop_name(target: Any) -> str | None:
+    if type(target).__mro__[1:2] and type(target).__mro__[1].__name__ == "HigherOrderOperator":
+        name = getattr(target, "__name__", None)
+        return name if isinstance(name, str) else None
+    return None
+
+
+def inline_transparent_wrappers(gm: Any, report: CaptureReport | None = None) -> int:
+    """Inline ``wrap_with_autocast`` / ``wrap_with_set_grad_enabled`` / ``wrap`` bodies in place.
+
+    These higher-order ops only scope a context manager (autocast, grad mode)
+    around a sub-graph; for performance modelling the body ops are what count.
+    Nested wrappers are inlined too.  Returns the number of wrappers inlined.
+    ``nn_module_stack`` metadata of the call site is propagated to body nodes
+    that lack one.
+    """
+    count = 0
+    pending = True
+    while pending:
+        pending = False
+        for node in list(gm.graph.nodes):
+            if node.op == "call_function" and _hop_name(node.target) in TRANSPARENT_WRAPPERS:
+                if _inline_one(gm, node, report):
+                    count += 1
+                    pending = True
+    if count:
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+    return count
+
+
+def _inline_one(gm: Any, node: Any, report: CaptureReport | None) -> bool:
+    """Inline one wrapper call ``node``; returns ``False`` if its shape is not recognised."""
+    import operator
+
+    from torch.fx.node import map_arg
+
+    graph = gm.graph
+    sub_index = next((i for i, a in enumerate(node.args) if getattr(a, "op", None) == "get_attr"), None)
+    if sub_index is None:
+        return False
+    body: Any = gm
+    for part in str(node.args[sub_index].target).split("."):  # nested bodies: "submod_1.submod_0"
+        body = getattr(body, part, None)
+    if body is None or not hasattr(body, "graph"):
+        return False
+    operands = list(node.args[sub_index + 1 :])
+    placeholders = [n for n in body.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) != len(operands):
+        return False
+    env = dict(zip(placeholders, operands, strict=True))
+    stack = node.meta.get("nn_module_stack")
+    result: Any = None
+    with graph.inserting_before(node):
+        for sub in body.graph.nodes:
+            if sub.op == "placeholder":
+                continue
+            if sub.op == "output":
+                result = map_arg(sub.args[0], env.__getitem__)
+                continue
+            if sub.op == "get_attr":
+                new = graph.get_attr(f"{node.args[sub_index].target}.{sub.target}")
+            else:
+                new = graph.node_copy(sub, env.__getitem__)
+            if stack and not new.meta.get("nn_module_stack"):
+                new.meta["nn_module_stack"] = dict(stack)
+            env[sub] = new
+    outputs = result if isinstance(result, (list, tuple)) else (result,)
+    for user in list(node.users):
+        if user.op == "call_function" and user.target is operator.getitem:
+            user.replace_all_uses_with(outputs[user.args[1]])
+            graph.erase_node(user)
+    if node.users:
+        node.replace_all_uses_with(outputs[0])
+    graph.erase_node(node)
+    name = _hop_name(node.target) or "wrap"
+    if report is not None:
+        report.inlined_wrappers[name] = report.inlined_wrappers.get(name, 0) + 1
+    return True
+
+
 class _Converter:
     """Converts one FX ``GraphModule`` to a SimGraph (shared offline/online)."""
 
@@ -267,6 +405,7 @@ class _Converter:
         weight_placeholders: Mapping[str, str],
         symbol_names: Mapping[str, str],
         report: CaptureReport,
+        collapse_modules: bool = True,
     ) -> None:
         self.torch = require_torch()
         self.gm = gm
@@ -275,12 +414,22 @@ class _Converter:
         self.weight_placeholders = dict(weight_placeholders)
         self.printer = _SymbolPrinter(symbol_names)
         self.report = report
+        self.collapse_modules = collapse_modules
         self.weight_meta: dict[str, TensorMeta] = {}
         self.weight_owner: dict[str, str] = {}
+        self.constant_keys: set[str] = set()
         self.origins: dict[str, frozenset[tuple[str, str]]] = {}
         self.nodes: list[SimNode] = []
         self.edges: list[SimEdge] = []
         self._edge_keys: set[tuple[str, str, str | None]] = set()
+        self._view_key: dict[Any, str] = {}
+        self._storage_of: dict[str, Any] = {}
+        self._attr_kind: dict[str, str] = {}
+        #: weight key -> parameter key it aliases (read as input, capacity counted once).
+        self.alias_of: dict[str, str] = {}
+        self._tied_keys: set[str] = set()
+        #: derived weight key -> (unread) parameter whose storage it views.
+        self.derived_from: dict[str, str] = {}
 
     # -------------------------------------------------------------- tensors
     @staticmethod
@@ -381,7 +530,25 @@ class _Converter:
             out |= self.origins.get(n.name, frozenset())
         return frozenset(out)
 
-    def _register_weight(self, key: str, fx_node: Any) -> None:
+    def _storage_info(self, value: Any) -> tuple[Any, Any] | None:
+        """``(storage_id, view_id)`` of a real (non-fake) tensor, else ``None``."""
+        torch = self.torch
+        if not isinstance(value, torch.Tensor) or isinstance(value, torch._subclasses.FakeTensor):
+            return None
+        try:
+            storage = value.untyped_storage()._cdata
+            return storage, (storage, value.storage_offset(), tuple(value.shape), tuple(value.stride()))
+        except Exception:  # noqa: BLE001 - e.g. tensor subclasses without storage
+            return None
+
+    def _register_weight(self, key: str, fx_node: Any, value: Any = None, kind: str = "parameter") -> None:
+        info = self._storage_info(value)
+        if info is not None:
+            key = self._view_key.setdefault(info[1], key)
+            self._storage_of[key] = info[0]
+        self._attr_kind.setdefault(key, kind)
+        if kind == "parameter":
+            self._attr_kind[key] = "parameter"
         if key not in self.weight_meta:
             metas = self._tensor_list(key, self._value(fx_node))
             if metas:
@@ -396,9 +563,49 @@ class _Converter:
             self._edge_keys.add(key)
             self.edges.append(SimEdge(src=src, dst=dst, tensor_name=tensor_name))
 
+    def _attr_value(self, target: str) -> Any:
+        for getter in (self.gm.get_parameter, self.gm.get_buffer):
+            try:
+                return getter(target)
+            except AttributeError:
+                continue
+        obj: Any = self.gm
+        try:
+            for part in target.split("."):
+                obj = getattr(obj, part)
+        except AttributeError:
+            return None
+        return obj
+
+    def _attr_kind_of(self, target: str) -> str:
+        """Kind of a ``get_attr`` tensor.
+
+        ``"parameter"``; ``"buffer"`` (persistent, part of the state dict);
+        ``"table"`` (non-persistent buffer: a derived lookup table such as a
+        rotary cache); ``"constant"`` (a plain tensor attribute lifted by the
+        tracer).
+        """
+        try:
+            self.gm.get_parameter(target)
+            return "parameter"
+        except AttributeError:
+            pass
+        try:
+            self.gm.get_buffer(target)
+        except AttributeError:
+            return "constant"
+        owner_path, _, leaf = target.rpartition(".")
+        try:
+            owner = self.gm.get_submodule(owner_path) if owner_path else self.gm
+        except AttributeError:
+            return "buffer"
+        return "table" if leaf in getattr(owner, "_non_persistent_buffers_set", ()) else "buffer"
+
+    # ------------------------------------------------------------ main loop
     def convert(self) -> tuple[list[SimNode], list[SimEdge]]:
         torch = self.torch
         graph = self.gm.graph
+        calls: list[Any] = []
         for fx_node in graph.nodes:
             self.report.num_fx_nodes += 1
             op = fx_node.op
@@ -411,25 +618,269 @@ class _Converter:
                 continue
             if op == "get_attr":
                 value = self._value(fx_node)
+                real = self._attr_value(str(fx_node.target))
                 if value is None:
-                    try:
-                        value = self.gm.get_parameter(fx_node.target)
-                    except AttributeError:
-                        try:
-                            value = self.gm.get_buffer(fx_node.target)
-                        except AttributeError:
-                            value = None
+                    value = real
                     if value is not None:
                         fx_node.meta["val"] = value
                 if isinstance(value, torch.Tensor):
-                    self._register_weight(str(fx_node.target), fx_node)
+                    target = str(fx_node.target)
+                    self._register_weight(target, fx_node, real, self._attr_kind_of(target))
                 else:
                     self.origins[fx_node.name] = frozenset()
                 continue
             if op == "output":
                 continue
-            self._convert_call(fx_node)
+            calls.append(fx_node)
+        by_name = {n.name: n for n in calls}
+        if self.collapse_modules:
+            plan = plan_collapse(self._scope_entries(calls), self._resolve_module_rule)
+            self.report.warnings.extend(plan.warnings)
+            order = plan.order
+            scopes = plan.scopes
+        else:
+            order, scopes = [n.name for n in calls], {}
+        self._classify_weights(order, scopes, by_name)
+        for item in order:
+            if isinstance(item, tuple):
+                scope = scopes[item[1]]
+                self._convert_scope(scope, [by_name[m] for m in scope.members])
+            else:
+                self._convert_call(by_name[item])
+        self._finalize_weight_report()
         return self.nodes, self.edges
+
+    def _is_pass_through(self, fx_node: Any) -> bool:
+        value = self._value(fx_node)
+        if not self._tensor_list(fx_node.name, value):
+            return True
+        rule = self.registry.resolve(candidate_names(fx_node, self.gm))
+        return rule is not None and rule.skip
+
+    def _classify_weights(
+        self, order: list[Any], scopes: Mapping[str, ModuleScope], by_name: Mapping[str, Any]
+    ) -> None:
+        """Decide which registered tensors are weights, aliases or constants.
+
+        Mirrors the conversion walk to find the emitted nodes ("readers") of
+        every key, propagating through pass-through ops.  Rules:
+
+        * parameters are weights (first reader owns, later readers see them as
+          tied inputs);
+        * a non-parameter tensor sharing storage with a *read* parameter (a
+          view lifted at trace time) is an *alias*: an input tied to that
+          parameter, so capacity is counted once per storage;
+        * non-persistent buffers that alias no parameter are *constants*
+          (rotary caches, ``inv_freq`` ...): derived lookup tables, attached to
+          no node -- streaming a whole table per use would grossly overstate
+          HBM traffic -- and listed in ``CaptureReport.constants``;
+        * any other non-parameter tensor (a persistent buffer, or a plain
+          tensor attribute lifted by the tracer, e.g. a weight re-laid-out at
+          load time) is a *derived weight*: a weight like a parameter, listed
+          in ``CaptureReport.derived_weights``; ``derived_from`` names the
+          unread parameter whose storage it views, if any.
+
+        Parameters never read are listed in ``CaptureReport.unread_weights``,
+        so ``sum(weights) == parameter bytes - unread + derived`` always holds.
+        """
+        readers: dict[str, set[str]] = {}
+        reach: dict[str, frozenset[str]] = {}
+        for fx_node in self.gm.graph.nodes:
+            keys = {k for kind, k in self.origins.get(fx_node.name, ()) if kind == "weight"}
+            if keys and fx_node.op in ("get_attr", "placeholder"):
+                reach[fx_node.name] = frozenset(keys)
+
+        def gather(nodes: Iterable[Any], skip: set[str] | None = None) -> frozenset[str]:
+            out: set[str] = set()
+            for n in nodes:
+                if skip is None or n.name not in skip:
+                    out |= reach.get(n.name, frozenset())
+            return frozenset(out)
+
+        for item in order:
+            if isinstance(item, tuple):
+                members = scopes[item[1]].members
+                names = set(members)
+                keys = gather((a for m in members for a in self._arg_nodes(by_name[m])), names)
+                for k in keys:
+                    readers.setdefault(k, set()).add(item[1])
+                continue
+            fx_node = by_name[item]
+            keys = gather(self._arg_nodes(fx_node))
+            if self._is_pass_through(fx_node):
+                reach[fx_node.name] = keys
+            else:
+                for k in keys:
+                    readers.setdefault(k, set()).add(fx_node.name)
+
+        params_by_storage: dict[Any, list[str]] = {}
+        for key, kind in self._attr_kind.items():
+            if kind == "parameter" and key in self._storage_of:
+                params_by_storage.setdefault(self._storage_of[key], []).append(key)
+        for key, kind in self._attr_kind.items():
+            if kind == "parameter" or key not in self.weight_meta:
+                continue
+            siblings = params_by_storage.get(self._storage_of.get(key))
+            read = [p for p in siblings or () if p in readers]
+            if read:
+                self.alias_of[key] = read[0]
+            elif siblings:
+                self.derived_from[key] = siblings[0]
+            elif kind == "table":
+                self.constant_keys.add(key)
+        self.report.constants = sorted(self.constant_keys)
+        self.report.aliased_weights = dict(sorted(self.alias_of.items()))
+
+    def _module_parameters(self) -> list[tuple[str, Any]]:
+        try:
+            return list(self.gm.named_parameters())
+        except Exception:  # noqa: BLE001 - online subgraphs may not own parameters
+            return []
+
+    def _finalize_weight_report(self) -> None:
+        def nbytes(key: str) -> float:
+            return float(self.weight_meta[key].nbytes())
+
+        self.report.derived_from = dict(sorted(self.derived_from.items()))
+        self.report.derived_weights = {
+            k: nbytes(k)
+            for k in sorted(self.weight_owner)
+            if self._attr_kind.get(k, "parameter") != "parameter"
+        }
+        read = set(self.weight_owner) | self._tied_keys
+        unread = {
+            k: nbytes(k)
+            for k, kind in self._attr_kind.items()
+            if kind == "parameter" and k in self.weight_meta and k not in read
+        }
+        # Parameters the traced graph never touches at all (e.g. a vision tower
+        # in a text-only decode step) have no get_attr node; list them too.
+        for name, param in self._module_parameters():
+            info = self._storage_info(param)
+            key = self._view_key.get(info[1], name) if info is not None else name
+            if key not in read and key not in unread:
+                unread[key] = float(param.numel() * param.element_size())
+        self.report.unread_weights = dict(sorted(unread.items()))
+
+    # -------------------------------------------------------- module scopes
+    def _scope_entries(self, calls: list[Any]) -> list[ScopeEntry]:
+        """Scope entries in graph order.
+
+        Only tensor-producing nodes join scopes and only tensor values count as
+        dependencies: sizes / SymInts / scalars carry no data dependency.
+        """
+        tensor_calls = {n.name for n in calls if self._holds_tensor(self._value(n))}
+        return [
+            ScopeEntry(
+                name=fx_node.name,
+                stack=parse_module_stack(fx_node.meta.get("nn_module_stack")),
+                uses=tuple(a.name for a in self._arg_nodes(fx_node) if a.name in tensor_calls),
+                eligible=fx_node.name in tensor_calls,
+            )
+            for fx_node in calls
+        ]
+
+    def _resolve_module_rule(self, candidates: list[str]) -> OpMappingRule | None:
+        rule = self.registry.resolve(candidates)
+        if rule is None or not rule.is_module_rule or rule.skip:
+            return None
+        return rule
+
+    def _route_args(
+        self, fx_node: Any, arg_nodes: Iterable[Any], *, internal: set[str] | None = None
+    ) -> tuple[list[TensorMeta], list[TensorMeta], list[str], list[tuple[str, str]]]:
+        """Classify the tensors flowing into ``fx_node`` (see ``_convert_call``).
+
+        ``internal`` names FX nodes of the same collapsed scope; their values
+        stay inside the node and are not inputs.
+        """
+        inputs: list[TensorMeta] = []
+        weights: list[TensorMeta] = []
+        tied: list[str] = []
+        sources: list[tuple[str, str]] = []
+        for arg in arg_nodes:
+            if internal is not None and arg.name in internal:
+                continue
+            origin = self.origins.get(arg.name, frozenset())
+            weight_keys = sorted(k for kind, k in origin if kind == "weight")
+            activ = [k for kind, k in origin if kind != "weight"]
+            for key in weight_keys:
+                if key in self.constant_keys:
+                    continue
+                if key in self.alias_of:
+                    tied.append(self.alias_of[key])
+                    self._tied_keys.add(self.alias_of[key])
+                    inputs.append(self.weight_meta[key])
+                elif key in self.weight_owner:
+                    # Tied / shared weight: already owned by an earlier node.  It is
+                    # read again here, so it appears as an input (not a weight) to
+                    # keep per-op traffic right without double-counting capacity.
+                    tied.append(key)
+                    self._tied_keys.add(key)
+                    inputs.append(self.weight_meta[key])
+                else:
+                    self.weight_owner[key] = fx_node.name
+                    weights.append(self.weight_meta[key])
+            if activ or not weight_keys:
+                inputs.extend(self._tensor_list(arg.name, self._value(arg)))
+                for kind, k in sorted(origin):
+                    if kind == "node":
+                        sources.append((k, arg.name))
+        return inputs, weights, tied, sources
+
+    def _emit(
+        self,
+        node_id: str,
+        op_type: OpType,
+        rule: OpMappingRule | None,
+        candidates: list[str],
+        inputs: list[TensorMeta],
+        weights: list[TensorMeta],
+        outputs: list[TensorMeta],
+        tied: list[str],
+        sources: list[tuple[str, str]],
+        ctx: FxOpContext,
+        extra_attrs: Mapping[str, Any] | None = None,
+    ) -> SimNode:
+        attributes: dict[str, Any] = {}
+        if rule is None:
+            attributes["original_target"] = candidates[0]
+            self.report.unmapped_ops[candidates[0]] = self.report.unmapped_ops.get(candidates[0], 0) + 1
+        else:
+            attributes.update(rule.default_attributes)
+            attributes["source_op"] = candidates[0]
+            if rule.attribute_extractor is not None:
+                try:
+                    extra = rule.attribute_extractor(ctx) or {}
+                    attributes.update(json.loads(json.dumps(extra, default=str)))
+                except Exception as exc:  # noqa: BLE001 - extractor bugs must not kill capture
+                    self.report.warnings.append(
+                        f"attribute_extractor for {candidates[0]} failed: {type(exc).__name__}: {exc}"
+                    )
+        attributes.update(extra_attrs or {})
+        if tied:
+            attributes["tied_weights"] = sorted(set(tied))
+        compute_dtype = _compute_dtype([*outputs, *inputs, *weights])
+        if compute_dtype == "none" and "flops" not in attributes:
+            # Integer / boolean bookkeeping (index casts, position arithmetic) does no
+            # floating-point work: bill it as memory traffic only.
+            attributes["flops"] = 0
+        node = SimNode(
+            node_id=node_id,
+            op_type=op_type,
+            name=node_id,
+            inputs=inputs,
+            weights=weights,
+            outputs=outputs,
+            compute_dtype=compute_dtype,
+            attributes=attributes,
+        )
+        self.nodes.append(node)
+        self.report.op_counts[op_type.value] = self.report.op_counts.get(op_type.value, 0) + 1
+        for src, tensor_name in sources:
+            if src != node.node_id:
+                self._add_edge(src, node.node_id, tensor_name)
+        return node
 
     def _convert_call(self, fx_node: Any) -> None:
         arg_nodes = self._arg_nodes(fx_node)
@@ -446,77 +897,256 @@ class _Converter:
             else:
                 self.origins[fx_node.name] = self._union(arg_nodes)
             self.report.num_skipped += 1
+            label = candidates[-1] if rule is not None and rule.skip else candidates[0]
+            self.report.skipped_ops[label] = self.report.skipped_ops.get(label, 0) + 1
             return
 
-        inputs: list[TensorMeta] = []
-        weights: list[TensorMeta] = []
-        tied: list[str] = []
-        sources: list[tuple[str, str]] = []
-        for arg in arg_nodes:
-            origin = self.origins.get(arg.name, frozenset())
-            weight_keys = sorted(k for kind, k in origin if kind == "weight")
-            activ = [k for kind, k in origin if kind != "weight"]
-            for key in weight_keys:
-                if key in self.weight_owner:
-                    # Tied / shared weight: already owned by an earlier node.  It is
-                    # read again here, so it appears as an input (not a weight) to
-                    # keep per-op traffic right without double-counting capacity.
-                    tied.append(key)
-                    inputs.append(self.weight_meta[key])
-                else:
-                    self.weight_owner[key] = fx_node.name
-                    weights.append(self.weight_meta[key])
-            if activ or not weight_keys:
-                inputs.extend(self._tensor_list(arg.name, self._value(arg)))
-                for kind, k in sorted(origin):
-                    if kind == "node":
-                        sources.append((k, arg.name))
-
+        inputs, weights, tied, sources = self._route_args(fx_node, arg_nodes)
         op_type = rule.canonical_op if rule is not None else OpType.CUSTOM
-        attributes: dict[str, Any] = {}
-        if rule is None:
-            attributes["original_target"] = candidates[0]
-            self.report.unmapped_ops[candidates[0]] = self.report.unmapped_ops.get(candidates[0], 0) + 1
-        else:
-            attributes.update(rule.default_attributes)
-            attributes["source_op"] = candidates[0]
-            if rule.attribute_extractor is not None:
-                ctx = FxOpContext(
-                    fx_node=fx_node,
-                    candidates=candidates,
-                    base_name=candidates[-1],
-                    inputs=inputs,
-                    weights=weights,
-                    outputs=outputs,
-                    args=[self._literal(a) for a in fx_node.args],
-                    kwargs={k: self._literal(v) for k, v in fx_node.kwargs.items()},
-                )
-                try:
-                    extra = rule.attribute_extractor(ctx) or {}
-                    attributes.update(json.loads(json.dumps(extra, default=str)))
-                except Exception as exc:  # noqa: BLE001 - extractor bugs must not kill capture
-                    self.report.warnings.append(
-                        f"attribute_extractor for {candidates[0]} failed: {type(exc).__name__}: {exc}"
-                    )
-        if tied:
-            attributes["tied_weights"] = sorted(set(tied))
-
-        node = SimNode(
-            node_id=fx_node.name,
-            op_type=op_type,
-            name=fx_node.name,
+        ctx = FxOpContext(
+            fx_node=fx_node,
+            candidates=candidates,
+            base_name=candidates[-1],
             inputs=inputs,
             weights=weights,
             outputs=outputs,
-            compute_dtype=_compute_dtype([*outputs, *inputs, *weights]),
-            attributes=attributes,
+            args=[self._literal(a) for a in fx_node.args],
+            kwargs={k: self._literal(v) for k, v in fx_node.kwargs.items()},
+            arg_tensors=[self._arg_tensor(a) for a in fx_node.args],
         )
-        self.nodes.append(node)
-        self.report.op_counts[op_type.value] = self.report.op_counts.get(op_type.value, 0) + 1
-        for src, tensor_name in sources:
-            if src != node.node_id:
-                self._add_edge(src, node.node_id, tensor_name)
-        self.origins[fx_node.name] = frozenset({("node", node.node_id)})
+        self._emit(fx_node.name, op_type, rule, candidates, inputs, weights, outputs, tied, sources, ctx)
+        self.origins[fx_node.name] = frozenset({("node", fx_node.name)})
+        self._propagate_mutation(fx_node, fx_node.name)
+
+    def _order_inputs(
+        self, inputs: list[TensorMeta], args: Iterable[Any], tied: list[str]
+    ) -> list[TensorMeta]:
+        """Stable-sort a collapsed node's inputs so cost rules see the main operand first.
+
+        Order: floating activations produced by other nodes, floating model
+        inputs, tied / aliased weights, then integer / boolean tensors (indices,
+        lengths).  Cost rules read ``inputs[0]`` as the token-major activation
+        and ``inputs[1]`` as the operand of weight-less GEMMs.
+        """
+        from_node: set[str] = set()
+        for a in args:
+            if any(kind == "node" for kind, _ in self.origins.get(a.name, ())):
+                from_node.update(t.name for t in self._tensor_list(a.name, self._value(a)))
+        tied_names = {self.weight_meta[k].name for k in tied if k in self.weight_meta}
+
+        def rank(t: TensorMeta) -> int:
+            if t.dtype.startswith(("int", "uint", "bool")):
+                return 3
+            if t.name in tied_names or t.name in self.weight_meta:
+                return 2
+            return 0 if t.name in from_node else 1
+
+        return sorted(inputs, key=rank)
+
+    def _set_member_origins(self, members: list[Any], member_names: set[str], node_id: str) -> None:
+        """Origins of a collapsed scope's members.
+
+        Members that compute something (or depend on a computing member) are
+        produced by the collapsed node.  Pure pass-through members that only
+        re-expose external inputs (``flatten(positions)`` inside a rotary
+        layer, say) keep the external origin: a later scope reading them does
+        not depend on this node.
+        """
+        computed: set[str] = set()
+        for m in members:
+            args = self._arg_nodes(m)
+            if not self._is_pass_through(m) or any(a.name in computed for a in args):
+                computed.add(m.name)
+                self.origins[m.name] = frozenset({("node", node_id)})
+            elif self._holds_tensor(self._value(m)):
+                self.origins[m.name] = self._union(args)
+            else:
+                self.origins[m.name] = frozenset()
+
+    def _mutated_args(self, fx_node: Any) -> list[Any]:
+        """FX nodes written in place by ``fx_node`` (``out=`` / ``self`` of ``op_``), per its schema."""
+        from torch.fx import Node
+
+        schema = getattr(fx_node.target, "_schema", None)
+        if schema is None or fx_node.op != "call_function":
+            return []
+        out: list[Any] = []
+        for i, arg in enumerate(schema.arguments):
+            info = arg.alias_info
+            if info is None or not info.is_write:
+                continue
+            value = fx_node.kwargs.get(arg.name)
+            if value is None and i < len(fx_node.args) and not arg.kwarg_only:
+                value = fx_node.args[i]
+            if isinstance(value, Node):
+                out.append(value)
+        return out
+
+    def _propagate_mutation(self, fx_node: Any, node_id: str) -> None:
+        """Make later readers of a buffer written in place depend on the writer.
+
+        ``torch.bmm(a, b, out=buf)`` returns ``buf``; code that keeps reading
+        ``buf`` (rather than the op's result) would otherwise lose the data
+        dependency.  The written buffer -- and every pass-through view chain
+        it was derived from, since views share storage -- now originates from
+        ``node_id``.
+        """
+        origin = frozenset({("node", node_id)})
+        stack = list(self._mutated_args(fx_node))
+        seen: set[str] = set()
+        while stack:
+            target = stack.pop()
+            if target.name in seen or target.op != "call_function":
+                continue
+            seen.add(target.name)
+            self.origins[target.name] = origin
+            if self._is_pass_through(target):
+                stack.extend(a for a in self._arg_nodes(target) if self._holds_tensor(self._value(a)))
+            for user in target.users:
+                if user is not fx_node and user.op == "call_function" and self._is_pass_through(user) \
+                        and self._holds_tensor(self._value(user)):
+                    stack.append(user)
+
+    def _escaping(self, members: list[Any], member_names: set[str]) -> list[Any]:
+        """Members whose tensor value is read outside the scope and is computed here.
+
+        Pure pass-through members (views of external inputs) are not outputs:
+        they keep their external origin (see :meth:`_set_member_origins`).
+        """
+        computed: set[str] = set()
+        out = []
+        for m in members:
+            args = self._arg_nodes(m)
+            if not self._is_pass_through(m) or any(a.name in computed for a in args):
+                computed.add(m.name)
+            if m.name in computed and self._holds_tensor(self._value(m)) and any(
+                u.name not in member_names and (u.op == "output" or self._holds_tensor(self._value(u)))
+                for u in m.users
+            ):
+                out.append(m)
+        # A cast of another escaping member is the same tensor in another dtype
+        # (e.g. a fp32 residual sum also exposed as bf16): keep only the source.
+        names = {m.name for m in out}
+        casts = {m.name: c for m in members if (c := self._cast_source(m)) is not None and c in member_names}
+        return [m for m in out if look_through(m.name, casts) == m.name or look_through(m.name, casts) not in names]
+
+    def _arg_tensor(self, arg: Any) -> TensorMeta | None:
+        from torch.fx import Node
+
+        if not isinstance(arg, Node):
+            return None
+        metas = self._tensor_list(arg.name, self._value(arg))
+        return metas[0] if len(metas) == 1 else None
+
+    def _cast_source(self, fx_node: Any) -> str | None:
+        """Name of the tensor ``fx_node`` merely converts (dtype / layout copy), else ``None``."""
+        base = candidate_names(fx_node, self.gm)[-1]
+        if base not in _CAST_OPS:
+            return None
+        tensors = [a for a in self._arg_nodes(fx_node) if self._holds_tensor(self._value(a))]
+        return tensors[0].name if len(tensors) == 1 else None
+
+    def _convert_scope(self, scope: ModuleScope, members: list[Any]) -> None:
+        rule: OpMappingRule = scope.rule
+        member_names = {m.name for m in members}
+        if rule.prologue_op is not None:
+            uses = {m.name: [a.name for a in self._arg_nodes(m)] for m in members}
+            act = {
+                m.name: [
+                    a.name
+                    for a in self._arg_nodes(m)
+                    if a.name not in member_names
+                    and any(kind != "weight" for kind, _ in self.origins.get(a.name, ()))
+                ]
+                for m in members
+            }
+            casts = {}
+            for m in members:
+                src = self._cast_source(m)
+                if src is not None and src in member_names:
+                    casts[m.name] = src
+            prologue, rest = peel_prologue([m.name for m in members], uses, act, casts)
+            if prologue:
+                by_name = {m.name: m for m in members}
+                self._collapse(
+                    scope, [by_name[n] for n in prologue], rule.prologue_op, None, suffix="prologue"
+                )
+                members = [by_name[n] for n in rest]
+        self._collapse(scope, members, rule.canonical_op, rule)
+
+    def _collapse(
+        self,
+        scope: ModuleScope,
+        members: list[Any],
+        op_type: OpType,
+        rule: OpMappingRule | None,
+        *,
+        suffix: str = "",
+    ) -> None:
+        member_names = {m.name for m in members}
+        escaping = self._escaping(members, member_names)
+        outputs: list[TensorMeta] = []
+        for m in escaping:
+            outputs.extend(self._tensor_list(m.name, self._value(m)))
+        self.report.num_collapsed += len(members)
+        if not outputs:
+            # Nothing observable leaves the scope (e.g. a pure in-place cache write):
+            # treat it like a skipped op.
+            union = self._union(a for m in members for a in self._arg_nodes(m) if a.name not in member_names)
+            for m in members:
+                self.origins[m.name] = union
+            self.report.num_skipped += len(members)
+            return
+        seen: dict[Any, None] = {}
+        for m in members:
+            for a in self._arg_nodes(m):
+                if a.name not in member_names:
+                    seen.setdefault(a, None)
+        inputs, weights, tied, sources = self._route_args(members[0], seen, internal=member_names)
+        inputs = self._order_inputs(inputs, seen, tied)
+        node_id = escaping[-1].name if not suffix else f"{escaping[-1].name}_{suffix}"
+        candidates = list(scope.candidates)
+        ctx = FxOpContext(
+            fx_node=escaping[-1],
+            candidates=candidates,
+            base_name=candidates[-1],
+            inputs=inputs,
+            weights=weights,
+            outputs=outputs,
+            args=[],
+            kwargs={},
+            module_path=scope.path,
+            module_class=scope.qualname,
+            members=list(members),
+        )
+        extra = {"module_path": scope.path}
+        if rule is None:
+            extra["source_op"] = candidates[0]
+            extra["module_part"] = suffix
+        node = self._emit(
+            node_id,
+            op_type,
+            rule if rule is not None else _PrologueRule(op_type),
+            candidates,
+            inputs,
+            weights,
+            outputs,
+            tied,
+            sources,
+            ctx,
+            extra,
+        )
+        self._set_member_origins(members, member_names, node.node_id)
+        if not suffix:  # count module calls, not the pieces a split call emits
+            key = candidates[0]
+            self.report.module_scopes[key] = self.report.module_scopes.get(key, 0) + 1
+
+
+class _PrologueRule(OpMappingRule):
+    """Synthetic rule used for the peeled prologue of a module scope."""
+
+    def __init__(self, op_type: OpType) -> None:
+        super().__init__(target_pattern="module::<prologue>", canonical_op=op_type, framework="roofsim")
 
 
 def graph_module_to_simgraph(
@@ -533,16 +1163,21 @@ def graph_module_to_simgraph(
     fold_min_block_size: int = 4,
     fold_stage: str = "custom",
     report: CaptureReport | None = None,
+    collapse_modules: bool = True,
 ) -> CaptureResult:
     """Convert an already shape-annotated FX ``GraphModule`` to a canonical SimGraph.
 
     Each FX node must carry ``meta["val"]`` (torch.export / FakeTensorProp) or
     ``meta["example_value"]`` (TorchDynamo).  ``weight_placeholders`` maps
     placeholder names that are really parameters/buffers to a stable weight
-    key; ``get_attr`` tensors are always treated as weights.
+    key; ``get_attr`` tensors are weights, aliases or constants (see the
+    module docstring).
+    ``collapse_modules=False`` disables ``module::`` scope collapsing.
+    Transparent higher-order wrappers are inlined into ``gm`` in place.
     """
     reg = registry if registry is not None else default_registry()
     rep = report if report is not None else CaptureReport()
+    inline_transparent_wrappers(gm, rep)
     conv = _Converter(
         gm,
         reg,
@@ -550,6 +1185,7 @@ def graph_module_to_simgraph(
         weight_placeholders=weight_placeholders or {},
         symbol_names=symbol_names or {},
         report=rep,
+        collapse_modules=collapse_modules,
     )
     nodes, edges = conv.convert()
     if strict and rep.unmapped_ops:
@@ -731,6 +1367,7 @@ def capture_fx(
     strict: bool = False,
     trace_mode: str = "auto",
     source_frontend: str = OFFLINE_SOURCE_FRONTEND,
+    collapse_modules: bool = True,
 ) -> CaptureResult:
     """Capture ``module`` into a SimGraph and return it with a :class:`CaptureReport`.
 
@@ -783,6 +1420,7 @@ def capture_fx(
         fold_min_block_size=fold_min_block_size,
         fold_stage=fold_stage,
         report=report,
+        collapse_modules=collapse_modules,
     )
 
 
@@ -823,10 +1461,12 @@ __all__ = [
     "FxOpContext",
     "OFFLINE_SOURCE_FRONTEND",
     "TORCH_INSTALL_HINT",
+    "TRANSPARENT_WRAPPERS",
     "candidate_names",
     "capture_fx",
     "capture_fx_to_simgraph",
     "graph_module_to_simgraph",
+    "inline_transparent_wrappers",
     "require_torch",
     "torch_dtype_to_ir",
 ]
