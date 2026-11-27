@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -237,11 +238,15 @@ class BuiltinRuleTablesTest(unittest.TestCase):
             self.assertTrue(reg.resolve(skipped).skip, skipped)
 
     def test_no_model_family_names_in_builtin_rules(self) -> None:
-        families = ("llama", "qwen", "mixtral", "deepseek_v", "gemma3_mm", "dbrx")
+        """Module rules name generic layer classes only: full pattern, class name included."""
+        families = re.compile(
+            r"llama|qwen|mixtral|mistral|deepseek|gemma|phi\d|siglip|dbrx|gpt|oai|glm|ernie|bailing|kimi|minimax",
+            re.IGNORECASE,
+        )
         for rule in default_registry().rules:
             if rule.is_module_rule:
-                module = rule.target_pattern.split("::", 1)[1].rsplit(".", 1)[0].lower()
-                self.assertFalse(any(f in module for f in families), rule.target_pattern)
+                with self.subTest(pattern=rule.target_pattern):
+                    self.assertIsNone(families.search(rule.target_pattern))
 
     def test_prologue_op_json_roundtrip_and_validation(self) -> None:
         reg = CanonicalOpRegistry()

@@ -414,9 +414,10 @@ def vllm_rules() -> list[OpMappingRule]:
                         collective_kind="all_gather")
         rules += _rules(["reduce_scatter"], OpType.COLLECTIVE, fw, namespace=ns,
                         collective_kind="reduce_scatter")
-    # Encoder (ViT) attention wrappers: [batch, seq, heads, dim], no KV cache.
-    rules += _rules(["torch_sdpa_wrapper", "flash_attn_maxseqlen_wrapper", "triton_attn_wrapper",
-                     "flashinfer_wrapper"], OpType.ATTENTION, fw, namespace="vllm", extractor=_bshd_attention_attrs)
+    # Encoder (ViT) attention wrapper ops (one per attention backend, all named
+    # ``<backend>_wrapper``): [batch, seq, heads, dim], no KV cache.
+    rules.append(OpMappingRule("vllm::*_wrapper", OpType.ATTENTION, fw, match="glob",
+                               attribute_extractor=_bshd_attention_attrs))
     rules += [
         OpMappingRule("vllm::*_mm", OpType.GEMM, fw, match="glob"),
         OpMappingRule("vllm::*gemm*", OpType.GEMM, fw, match="glob"),
@@ -433,34 +434,25 @@ def _vllm_module_rules(fw: str) -> list[OpMappingRule]:
     """Generic vLLM layer classes (``vllm.model_executor.layers.*``) collapsed into one canonical op each.
 
     Same contract as :func:`_sglang_module_rules`: norms peel the fused
-    residual add off as an ``elementwise`` prologue.
+    residual add off as an ``elementwise`` prologue.  Variant families of a
+    layer kind are matched by class-name suffix, never by variant name.
     """
     L = "vllm.model_executor.layers"
     rules = [
-        _module_rule(f"{L}.layernorm.{cls}", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE, norm_kind=kind)
-        for cls, kind in (("RMSNorm", "rmsnorm"), ("GemmaRMSNorm", "rmsnorm"), ("LayerNorm", "layernorm"))
+        _module_rule(f"{L}.layernorm.*RMSNorm", OpType.NORM, fw, match="glob",
+                     prologue_op=OpType.ELEMENTWISE, norm_kind="rmsnorm"),
+        _module_rule(f"{L}.layernorm.LayerNorm", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE,
+                     norm_kind="layernorm"),
+        _module_rule(f"{L}.rotary_embedding.*RotaryEmbedding", OpType.ELEMENTWISE, fw, match="glob",
+                     elementwise_kind="rope"),
     ]
     rules += [
         _module_rule(f"{L}.activation.{cls}", OpType.ACTIVATION, fw, activation_kind=kind)
         for cls, kind in (
             ("SiluAndMul", "silu_and_mul"), ("MulAndSilu", "mul_and_silu"), ("GeluAndMul", "gelu_and_mul"),
             ("SituAndMul", "situ_and_mul"), ("FatreluAndMul", "fatrelu_and_mul"),
-            ("SwigluOAIAndMul", "swiglu_oai_and_mul"), ("GELU", "gelu"), ("GELUTanh", "gelu_tanh"),
-            ("NewGELU", "gelu"), ("FastGELU", "gelu_fast"), ("QuickGELU", "quick_gelu"),
-            ("ReLUSquaredActivation", "relu2"), ("XIELU", "xielu"),
-        )
-    ]
-    rules += [
-        _module_rule(f"{L}.rotary_embedding.{mod}.{cls}", OpType.ELEMENTWISE, fw, elementwise_kind="rope")
-        for mod, cls in (
-            ("base", "RotaryEmbedding"), ("linear_scaling_rope", "LinearScalingRotaryEmbedding"),
-            ("ntk_scaling_rope", "NTKScalingRotaryEmbedding"),
-            ("dynamic_ntk_scaling_rope", "DynamicNTKScalingRotaryEmbedding"),
-            ("dynamic_ntk_alpha_rope", "DynamicNTKAlphaRotaryEmbedding"),
-            ("yarn_scaling_rope", "YaRNScalingRotaryEmbedding"),
-            ("deepseek_scaling_rope", "DeepseekScalingRotaryEmbedding"),
-            ("phi3_long_rope_scaled_rope", "Phi3LongRoPEScaledRotaryEmbedding"),
-            ("mrope", "MRotaryEmbedding"), ("gemma4_rope", "Gemma4RotaryEmbedding"),
+            ("GELU", "gelu"), ("GELUTanh", "gelu_tanh"), ("NewGELU", "gelu"), ("FastGELU", "gelu_fast"),
+            ("QuickGELU", "quick_gelu"), ("ReLUSquaredActivation", "relu2"), ("XIELU", "xielu"),
         )
     ]
     rules += [
@@ -522,12 +514,14 @@ def _module_rule(
     *,
     prologue_op: OpType | None = None,
     extractor: Callable[[Any], dict[str, Any]] | None = None,
+    match: str = "exact",
     **default_attributes: Any,
 ) -> OpMappingRule:
     return OpMappingRule(
         target_pattern=f"module::{qualname}",
         canonical_op=op,
         framework=framework,
+        match=match,
         attribute_extractor=extractor,
         default_attributes=dict(default_attributes),
         prologue_op=prologue_op,
@@ -543,27 +537,20 @@ def _sglang_module_rules(fw: str) -> list[OpMappingRule]:
     """
     L = "sglang.srt.layers"
     rules = [
-        _module_rule(f"{L}.layernorm.{cls}", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE, norm_kind=kind)
-        for cls, kind in (
-            ("RMSNorm", "rmsnorm"), ("GemmaRMSNorm", "rmsnorm"), ("Gemma3RMSNorm", "rmsnorm"),
-            ("Gemma4RMSNorm", "rmsnorm"), ("RMSNormWithoutScale", "rmsnorm"), ("LayerNorm", "layernorm"),
-        )
+        _module_rule(f"{L}.layernorm.*RMSNorm", OpType.NORM, fw, match="glob",
+                     prologue_op=OpType.ELEMENTWISE, norm_kind="rmsnorm"),
+        _module_rule(f"{L}.layernorm.RMSNormWithoutScale", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE,
+                     norm_kind="rmsnorm"),
+        _module_rule(f"{L}.layernorm.LayerNorm", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE,
+                     norm_kind="layernorm"),
+        _module_rule(f"{L}.rotary_embedding.*RotaryEmbedding", OpType.ELEMENTWISE, fw, match="glob",
+                     elementwise_kind="rope"),
     ]
     rules += [
         _module_rule(f"{L}.activation.{cls}", OpType.ACTIVATION, fw, activation_kind=kind)
         for cls, kind in (
             ("SiluAndMul", "silu_and_mul"), ("GeluAndMul", "gelu_and_mul"), ("SituAndMul", "situ_and_mul"),
             ("NewGELU", "gelu"), ("QuickGELU", "quick_gelu"), ("ReLU2", "relu2"), ("XIELU", "xielu"),
-        )
-    ]
-    rules += [
-        _module_rule(f"{L}.rotary_embedding.{mod}.{cls}", OpType.ELEMENTWISE, fw, elementwise_kind="rope")
-        for mod, cls in (
-            ("base", "RotaryEmbedding"), ("base", "LinearScalingRotaryEmbedding"),
-            ("rope_variant", "DeepseekScalingRotaryEmbedding"), ("rope_variant", "Llama3RotaryEmbedding"),
-            ("rope_variant", "DynamicNTKScalingRotaryEmbedding"), ("rope_variant", "DynamicNTKAlphaRotaryEmbedding"),
-            ("rope_variant", "Phi3LongRoPEScaledRotaryEmbedding"), ("yarn", "YaRNScalingRotaryEmbedding"),
-            ("mrope", "MRotaryEmbedding"), ("mrope", "YaRNScalingMRotaryEmbedding"),
         )
     ]
     rules += [

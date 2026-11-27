@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -25,6 +26,14 @@ from roofsim.frontends._builtin_rules import (  # noqa: E402
 from roofsim.frontends.op_registry import CanonicalOpRegistry, default_registry  # noqa: E402
 from roofsim.ir.simgraph import LayerGroup, OpType, SimEdge, SimGraph, SimNode, TensorMeta  # noqa: E402
 
+# Model-family names and attention-backend names that no vLLM rule pattern may
+# carry (rules match generic layer classes / op-name shapes instead).
+FORBIDDEN_IDENTIFIER = re.compile(
+    r"llama|qwen|mixtral|mistral|deepseek|gemma|phi\d|siglip|dbrx|gpt_?oss|oai|glm|ernie|bailing|kimi|minimax|"
+    r"falcon|olmo|sdpa|flashinfer|triton|aiter",
+    re.IGNORECASE,
+)
+
 
 class _Ctx:
     def __init__(self, inputs=(), weights=(), outputs=(), args=(), arg_tensors=()):
@@ -43,12 +52,12 @@ class VllmModuleRulesTest(unittest.TestCase):
         L = "module::vllm.model_executor.layers"
         expected = {
             f"{L}.layernorm.RMSNorm": (OpType.NORM, OpType.ELEMENTWISE),
-            f"{L}.layernorm.GemmaRMSNorm": (OpType.NORM, OpType.ELEMENTWISE),
+            f"{L}.layernorm.VariantRMSNorm": (OpType.NORM, OpType.ELEMENTWISE),
             f"{L}.layernorm.LayerNorm": (OpType.NORM, OpType.ELEMENTWISE),
             f"{L}.activation.SiluAndMul": (OpType.ACTIVATION, None),
             f"{L}.activation.GeluAndMul": (OpType.ACTIVATION, None),
             f"{L}.rotary_embedding.base.RotaryEmbedding": (OpType.ELEMENTWISE, None),
-            f"{L}.rotary_embedding.deepseek_scaling_rope.DeepseekScalingRotaryEmbedding": (OpType.ELEMENTWISE, None),
+            f"{L}.rotary_embedding.some_scaling_rope.SomeScalingRotaryEmbedding": (OpType.ELEMENTWISE, None),
             f"{L}.logits_processor.LogitsProcessor": (OpType.LM_HEAD, None),
         }
         for name, (op, prologue) in expected.items():
@@ -69,17 +78,27 @@ class VllmModuleRulesTest(unittest.TestCase):
 
     def test_vit_attention_wrappers_are_attention_not_glob_custom(self) -> None:
         reg = CanonicalOpRegistry().load_builtin("vllm")
-        for op in ("torch_sdpa_wrapper", "flash_attn_maxseqlen_wrapper", "triton_attn_wrapper", "flashinfer_wrapper"):
+        for op in ("backend_a_wrapper", "backend_b_maxseqlen_wrapper"):
             with self.subTest(op=op):
                 rule = reg.resolve(f"vllm::{op}")
                 self.assertEqual(rule.canonical_op, OpType.ATTENTION)
                 self.assertIs(rule.attribute_extractor, _bshd_attention_attrs)
 
+    def test_variant_classes_match_by_suffix_only(self) -> None:
+        reg = default_registry()
+        L = "module::vllm.model_executor.layers"
+        self.assertEqual(reg.resolve(f"{L}.layernorm.AnyRMSNorm").default_attributes, {"norm_kind": "rmsnorm"})
+        self.assertEqual(reg.resolve(f"{L}.rotary_embedding.x_rope.XRotaryEmbedding").default_attributes,
+                         {"elementwise_kind": "rope"})
+        for name in (f"{L}.layernorm.RMSNormGated", f"{L}.rotary_embedding.base.RotaryEmbeddingBase",
+                     "module::other.layers.layernorm.AnyRMSNorm"):
+            with self.subTest(name=name):
+                self.assertIsNone(reg.resolve(name))
+
     def test_rules_name_no_model_family(self) -> None:
-        families = ("llama", "qwen", "mixtral", "deepseek_v", "gemma3", "siglip", "dbrx")
         for rule in vllm_rules():
-            module = rule.target_pattern.split("::", 1)[1].rsplit(".", 1)[0].lower()
-            self.assertFalse(any(f in module for f in families), rule.target_pattern)
+            with self.subTest(pattern=rule.target_pattern):
+                self.assertIsNone(FORBIDDEN_IDENTIFIER.search(rule.target_pattern))
 
 
 class BshdAttentionAttrsTest(unittest.TestCase):

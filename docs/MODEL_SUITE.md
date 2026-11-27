@@ -158,9 +158,8 @@ everywhere**, so the allow-lists are empty. The manifest is
 | gemma3_vlm | prefill | 905 | 59 | 2x vision block + 2x (sliding+full) decoder pair | attention 6 (2 vision `mha` via `vllm::torch_sdpa_wrapper` + 4 decoder `gqa`), gemm 26, norm 31, elementwise 27, activation 6, embedding 2, lm_head 1 |
 | gemma3_vlm | decode | 814 | 35 | 2x decoder pair | attention 4, gemm 16, norm 25, elementwise 14, activation 4, embedding 1, lm_head 1 |
 
-Collapsed module scopes: `RMSNorm` / `GemmaRMSNorm` / `LayerNorm`,
-`SiluAndMul` / `GeluAndMul`, `RotaryEmbedding` /
-`DeepseekScalingRotaryEmbedding` and `LogitsProcessor`. *Constants*: the
+Collapsed module scopes: `*RMSNorm` / `LayerNorm`, `SiluAndMul` /
+`GeluAndMul`, `*RotaryEmbedding` and `LogitsProcessor`. *Constants*: the
 rotary `cos_sin_cache`. MLA: vLLM registers `W_UK_T` / `W_UV` as
 **parameters** next to `kv_b_proj`. Prefill reports `W_UK_T` + `W_UV` as
 unread, decode reports `kv_b_proj.weight` as unread (262144 B each), and the
@@ -315,9 +314,9 @@ possible).
 
 * `aten`: `conv1d/2d/3d`, `convolution`, `conv_transpose*` -> `gemm` with implicit-GEMM `flops`; `bitwise_not/xor`, `logical_xor`, rounding, `isnan/isinf`, `outer`, avg/max/adaptive pooling, `pixel_(un)shuffle`, `prod/all/any/argmax/argmin/logsumexp` -> `elementwise`. Skipped (no data / layout only): `numpy_T`, `mT`, `mH`, `adjoint`, `randint`, `rand*`, `randperm`, `empty_strided`, `lift`, `resolve_conj/neg`, `*_copy` view variants, `_reshape_alias`, `unfold`. `scaled_dot_product_attention` now records `kv_len` (keys per query) and declares no persistent KV cache.
 * `sglang` module rules (`sglang.srt.layers.*`, generic layer classes only):
-  * `layernorm.{RMSNorm, GemmaRMSNorm, Gemma3RMSNorm, Gemma4RMSNorm, RMSNormWithoutScale, LayerNorm}` -> `norm` (prologue `elementwise`)
+  * `layernorm.*RMSNorm` (glob: any class name ending in `RMSNorm`), `layernorm.RMSNormWithoutScale`, `layernorm.LayerNorm` -> `norm` (prologue `elementwise`)
   * `activation.{SiluAndMul, GeluAndMul, SituAndMul, NewGELU, QuickGELU, ReLU2, XIELU}` -> `activation`
-  * rotary classes in `rotary_embedding.{base, rope_variant, yarn, mrope}` -> `elementwise` (`rope`)
+  * `rotary_embedding.*RotaryEmbedding` (glob: any rotary class in any submodule) -> `elementwise` (`rope`)
   * `moe.topk.TopK` -> `moe_router` (`top_k`, `n_routed_experts`)
   * `moe.fused_moe_triton.layer.FusedMoE` -> `moe_fused` (`n_experts`, `top_k`, routed-only `flops`)
   * `logits_processor.LogitsProcessor` -> `lm_head` (`flops` over projected rows)
@@ -325,19 +324,26 @@ possible).
 
 ### Generic changes for vLLM (Issue #58)
 
-No model names appear in `src/`. Every rule lives in
+No model-family or attention-backend names appear in `src/` rule patterns:
+variant layer classes (e.g. a model-specific RMSNorm or rotary variant) are
+matched by class-name suffix globs, and a test rejects family names anywhere in
+a rule pattern, class name included. Model-specific activations whose class
+name carries a family / vendor name (vLLM `SwigluOAIAndMul`) are deliberately
+not mapped; a model using one fails the 0-unmapped-ops check instead of
+silently passing. Every rule lives in
 `src/roofsim/frontends/_builtin_rules.py`, in the same structure as the
 SGLang rules: `_vllm_module_rules` next to `_sglang_module_rules`, and the
 `roofsim` stub rules in `roofsim_rules`. #57 will move this rule data to JSON.
 
 1. **`vllm` module rules** (`vllm.model_executor.layers.*`, generic layer
    classes only):
-   * `layernorm.{RMSNorm, GemmaRMSNorm, LayerNorm}` -> `norm` (prologue `elementwise`)
-   * `activation.{SiluAndMul, MulAndSilu, GeluAndMul, SituAndMul, FatreluAndMul, SwigluOAIAndMul, GELU, GELUTanh, NewGELU, FastGELU, QuickGELU, ReLUSquaredActivation, XIELU}` -> `activation`
-   * `rotary_embedding.<module>.{RotaryEmbedding, LinearScalingRotaryEmbedding, NTKScalingRotaryEmbedding, DynamicNTKScalingRotaryEmbedding, DynamicNTKAlphaRotaryEmbedding, YaRNScalingRotaryEmbedding, DeepseekScalingRotaryEmbedding, Phi3LongRoPEScaledRotaryEmbedding, MRotaryEmbedding, Gemma4RotaryEmbedding}` -> `elementwise` (`rope`)
+   * `layernorm.*RMSNorm` (glob) and `layernorm.LayerNorm` -> `norm` (prologue `elementwise`)
+   * `activation.{SiluAndMul, MulAndSilu, GeluAndMul, SituAndMul, FatreluAndMul, GELU, GELUTanh, NewGELU, FastGELU, QuickGELU, ReLUSquaredActivation, XIELU}` -> `activation`
+   * `rotary_embedding.*RotaryEmbedding` (glob) -> `elementwise` (`rope`)
    * `logits_processor.LogitsProcessor` -> `lm_head`
-2. **vLLM ViT attention wrappers** `vllm::{torch_sdpa_wrapper, flash_attn_maxseqlen_wrapper, triton_attn_wrapper, flashinfer_wrapper}`
-   -> `attention`. A new extractor (`_bshd_attention_attrs`) reads the
+2. **vLLM ViT attention wrappers**: one glob `vllm::*_wrapper` (vLLM 0.34.0
+   registers one `<backend>_wrapper` op per ViT attention backend, e.g.
+   `torch_sdpa_wrapper`) -> `attention`. A new extractor (`_bshd_attention_attrs`) reads the
    token-major `[batch, seq, heads, head_dim]` layout: heads, head dim, kind,
    `kv_len` and no persistent KV cache. Before this, the glob
    `vllm::*attention*` did not match these names, so they were unmapped.
