@@ -1,8 +1,8 @@
 """Simulation-level invariant matrix: parallelism, fusion, topology, phase gating (#33).
 
 Invariants 5 (parallelism), 6 (fusion) and 8 (topology) over the matrix of
-``tests/fixtures/invariant_matrix.py``, plus the phase-gating case pinned to the
-engine bug #37 (``expectedFailure``).  Pure standard library.
+``tests/fixtures/invariant_matrix.py``, plus phase gating through
+``LayerGroup.active_in_phases`` (#37).  Pure standard library.
 """
 
 from __future__ import annotations
@@ -22,8 +22,10 @@ for _p in (str(ROOT / "src"), str(ROOT / "tests")):
 
 from fixtures import invariant_matrix as im  # noqa: E402
 from fixtures import parallelism_matrix as pm  # noqa: E402
+from passes_support import PRESETS, deployments, with_preset  # noqa: E402
 from roofsim.hardware.topology import ClusterTopology  # noqa: E402
-from roofsim.ir.simgraph import OpType  # noqa: E402
+from roofsim.ir.simgraph import OpType, SimGraph  # noqa: E402
+from roofsim.passes import lower_graph  # noqa: E402
 from roofsim.passes.sharding import SHARDING_RULES  # noqa: E402
 
 REL = 1e-9
@@ -338,75 +340,120 @@ class TestTopologyInvariants(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # Phase gating (P-D / decode step composition)                                #
 # --------------------------------------------------------------------------- #
-def _vision_gated_vlm():
-    """mini_vlm with the vision tower marked prefill-only (layer group + ungrouped prefix)."""
-    g = copy.deepcopy(im.graph("mini_vlm"))
-    vision_groups = {grp.group_id for grp in g.layer_groups if grp.stage == "vision"}
-    for grp in g.layer_groups:
-        if grp.group_id in vision_groups:
-            grp.active_in_phases = ["prefill"]
-    # Ungrouped nodes that only depend on vision outputs form the vision prefix.
-    vision = {n.node_id for n in g.nodes if n.layer_group_id in vision_groups}
-    producers = {}
-    for e in g.edges:
-        producers.setdefault(e.dst, set()).add(e.src)
-    by_id = {n.node_id: n for n in g.nodes}
-    changed = True
-    while changed:
-        changed = False
-        for n in g.nodes:
-            if n.layer_group_id is None and n.node_id not in vision:
-                srcs = producers.get(n.node_id, set())
-                consumers_vision = any(e.src == n.node_id and e.dst in vision for e in g.edges)
-                if (srcs and srcs <= vision) or (not srcs and consumers_vision):
-                    vision.add(n.node_id)
-                    changed = True
-    prefix = sorted(v for v in vision if by_id[v].layer_group_id is None)
-    for nid in prefix:
-        by_id[nid].execution["role"] = "prefill"  # docs/ARCHITECTURE.md §3 node-level gate
-    return g, vision_groups, prefix
+#: The VLM vision prefix / suffix that sit in ``repeat=1`` prefill-only phase blocks (#37).
+VLM_PHASE_BLOCK_NODES = ("vit_patch_embed", "aligner_proj", "aligner_norm")
+#: ``mini_vlm`` decode bindings: a decode step carries no new image.
+VLM_DECODE_EXTRA = {"M_vis": 0}
+
+
+def _billed(result) -> set[str]:
+    return {o.node_id for o in im.iter_ops(result.op_results)}
+
+
+def _member_ids(nodes) -> set[str]:
+    """Node ids plus the member ids of fused supernodes (fusion presets fold the aligner)."""
+    ids = set()
+    for n in nodes:
+        ids.add(n.node_id)
+        ids.update(m["node_id"] for m in n.attributes.get("members", []))
+    return ids
 
 
 class TestPhaseGatingInvariants(unittest.TestCase):
-    def test_vision_prefix_is_derived_from_graph_structure(self) -> None:
-        """Ungrouped nodes fed only by (or only feeding) the vision groups form the prefix."""
-        _, groups, prefix = _vision_gated_vlm()
-        self.assertTrue(groups)
-        self.assertEqual(prefix, ["aligner_norm", "aligner_proj", "vit_patch_embed"])
+    """Phase membership is declared only by ``LayerGroup.active_in_phases`` (#37).
+
+    ``docs/ARCHITECTURE.md`` §3: ungrouped nodes are active in every phase and a
+    ``repeat=1`` group may be used purely to gate a block to a phase.
+    """
+
+    def test_vlm_vision_tower_is_declared_prefill_only_by_layer_groups(self) -> None:
+        g = im.graph("mini_vlm")
+        groups = g.get_layer_group_map()
+        by_id = {n.node_id: n for n in g.nodes}
+        vision = {grp.group_id for grp in g.layer_groups if grp.stage == "vision"}
+        self.assertEqual(im.prefill_only_groups(g), vision)
+        for nid in VLM_PHASE_BLOCK_NODES:
+            grp = groups[by_id[nid].layer_group_id]
+            self.assertEqual((grp.repeat, grp.active_in_phases), (1, ["prefill"]), nid)
+        self.assertEqual(groups["vit_layer"].active_in_phases, ["prefill"])
+        ungrouped = sorted(n.node_id for n in g.nodes if n.layer_group_id is None)
+        self.assertEqual(ungrouped, ["multimodal_concat", "text_embed"])
 
     def test_prefill_only_layer_groups_are_not_billed_in_decode(self) -> None:
         """Group-level gating (``LayerGroup.active_in_phases``) removes prefill-only work from decode."""
-        vlm, vlm_groups, _ = _vision_gated_vlm()
-        mla = im.graph("mini_mla_sparse")
-        cases = (("mini_mla_sparse", mla, im.prefill_only_groups(mla)), ("mini_vlm", vlm, vlm_groups))
-        for (model, graph, gated), chip in itertools.product(cases, im.CHIPS):
+        for model, chip in itertools.product(("mini_mla_sparse", "mini_vlm"), im.CHIPS):
+            g = im.graph(model)
+            gated = im.prefill_only_groups(g)
             self.assertTrue(gated)
-            dec = im.simulate_cell(model, chip, "colocated_tp1", "decode", g=graph)
-            pre = im.simulate_cell(model, chip, "colocated_tp1", "prefill", g=graph)
+            extra = VLM_DECODE_EXTRA if model == "mini_vlm" else None
+            dec = im.simulate_cell(model, chip, "colocated_tp1", "decode", extra=extra)
+            pre = im.simulate_cell(model, chip, "colocated_tp1", "prefill")
             with self.subTest(model=model, chip=chip):
-                self.assertEqual([o.node_id for o in dec.op_results if o.layer_group_id in gated], [])
+                self.assertEqual([o.node_id for o in im.iter_ops(dec.op_results) if o.layer_group_id in gated], [])
                 self.assertTrue([o.node_id for o in pre.op_results if o.layer_group_id in gated])
 
-    @unittest.expectedFailure  # engine bug #37: ungrouped nodes cannot be phase-gated
-    def test_prefill_only_ungrouped_nodes_are_not_billed_in_decode(self) -> None:
-        """The VLM vision prefix (patch embed + aligner) runs once per image, at prefill.
+    def test_vlm_phase_block_and_ungrouped_nodes_follow_the_documented_rule(self) -> None:
+        """(a) the ``repeat=1`` prefill-only prefix is absent from decode and present in
+        prefill on every chip; (b) ungrouped nodes are billed in both phases."""
+        g = im.graph("mini_vlm")
+        ungrouped = {n.node_id for n in g.nodes if n.layer_group_id is None}
+        self.assertTrue(ungrouped)
+        for chip in im.CHIPS:
+            dec = _billed(im.simulate_cell("mini_vlm", chip, "colocated_tp1", "decode", extra=VLM_DECODE_EXTRA))
+            pre = _billed(im.simulate_cell("mini_vlm", chip, "colocated_tp1", "prefill"))
+            with self.subTest(chip=chip):
+                self.assertEqual(sorted(dec & set(VLM_PHASE_BLOCK_NODES)), [])
+                self.assertEqual(sorted(pre & set(VLM_PHASE_BLOCK_NODES)), sorted(VLM_PHASE_BLOCK_NODES))
+                self.assertLessEqual(ungrouped, dec)
+                self.assertLessEqual(ungrouped, pre)
 
-        A decode step, which carries no new image, must not bill it
-        (ARCHITECTURE.md §3 ``execution.role``).  Single aggregate assertion so
-        nothing but the #37 defect can satisfy ``expectedFailure``.
-        """
-        g, _, prefix = _vision_gated_vlm()
-        leaked = {
-            chip: [
-                o.node_id
-                for o in im.simulate_cell(
-                    "mini_vlm", chip, "colocated_tp1", "decode", g=g, extra={"M_vis": 0}
-                ).op_results
-                if o.node_id in prefix
-            ]
-            for chip in im.CHIPS
-        }
-        self.assertEqual(leaked, dict.fromkeys(im.CHIPS, []))
+    def test_vlm_decode_concat_carries_no_image_bytes(self) -> None:
+        """With ``M_vis = 0`` the image half of ``multimodal_concat`` is 0 bytes in decode."""
+        for chip in im.CHIPS:
+            r0 = im.ops_by_id(im.simulate_cell("mini_vlm", chip, "colocated_tp1", "decode", extra=VLM_DECODE_EXTRA))
+            r1 = im.ops_by_id(im.simulate_cell("mini_vlm", chip, "colocated_tp1", "decode", extra={"M_vis": 1}))
+            with self.subTest(chip=chip):
+                self.assertGreater(r0["multimodal_concat"].hbm_act_kv_bytes, 0.0)
+                self.assertLess(r0["multimodal_concat"].hbm_act_kv_bytes,
+                                r1["multimodal_concat"].hbm_act_kv_bytes)
+
+    def test_repeat_one_phase_block_round_trips_lowers_and_expands(self) -> None:
+        """(c) a ``repeat=1`` prefill-only group survives JSON, the schema, every
+        preset's lowering and ``expand_layer_groups()``."""
+        g = im.graph("mini_vlm")
+        blocks = {n.layer_group_id for n in g.nodes if n.node_id in VLM_PHASE_BLOCK_NODES}
+
+        def phase_blocks(graph: SimGraph) -> dict:
+            return {grp.group_id: (grp.repeat, grp.active_in_phases)
+                    for grp in graph.layer_groups if grp.group_id in blocks}
+
+        expected = dict.fromkeys(sorted(blocks), (1, ["prefill"]))
+        rt = SimGraph.from_dict(json.loads(json.dumps(g.to_dict())))
+        self.assertEqual(rt.to_dict(), g.to_dict())
+        self.assertEqual(rt.validate(), [])
+        self.assertEqual(phase_blocks(rt), expected)
+        try:
+            import jsonschema  # type: ignore
+        except ImportError:  # pragma: no cover - stdlib gate
+            jsonschema = None
+        if jsonschema is not None:
+            schema = _load(ROOT / "schemas" / "simgraph.schema.json")
+            jsonschema.validate(instance=json.loads(json.dumps(g.to_dict())), schema=schema)
+        for (dname, dep), preset in itertools.product(deployments().items(), PRESETS):
+            for role in dep["roles"]:
+                out = lower_graph(g, with_preset(dep, preset), role)
+                with self.subTest(deployment=dname, preset=preset, role=role):
+                    self.assertEqual(out.validate(), [])
+                    self.assertEqual(phase_blocks(out), expected)
+                    pre = _member_ids(out.nodes_for_phase("prefill"))
+                    dec = _member_ids(out.nodes_for_phase("decode"))
+                    self.assertLessEqual(set(VLM_PHASE_BLOCK_NODES), pre)
+                    self.assertFalse(set(VLM_PHASE_BLOCK_NODES) & dec)
+        flat = g.expand_layer_groups()
+        self.assertEqual(flat.validate(), [])
+        flat_ids = {n.node_id for n in flat.nodes}
+        for nid in VLM_PHASE_BLOCK_NODES:
+            self.assertEqual(sorted(i for i in flat_ids if i.split("__L")[0] == nid), [f"{nid}__L0"])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,17 @@ Multi-stage heterogeneous topology:
 * a multimodal concatenation of vision + text tokens,
 * ``decoder`` stage: 2-layer GQA LLM backbone,
 * ``head`` stage: final norm + LM head.
+
+Phase gating (#37, ``docs/ARCHITECTURE.md`` §3): the image is encoded once, at
+prefill.  The patch embedding (``vit_prefix``), the ViT stack (``vit_layer``)
+and the aligner (``vision_aligner``) are layer groups with
+``active_in_phases=["prefill"]``; the two ``repeat=1`` groups exist purely as
+phase blocks.  ``text_embed`` and ``multimodal_concat`` stay ungrouped and are
+therefore active in every phase.  A decode step carries no new image, so it
+must bind ``M_vis = 0``: the vision half of the concat (and of every
+``M_vis+M`` decoder activation) is then 0 bytes.  Like any layer group, a
+``repeat=1`` phase block is also a pipeline-stage boundary, so the fixture has
+four PP boundaries instead of two.
 """
 
 from __future__ import annotations
@@ -55,9 +66,24 @@ def build_simgraph() -> SimGraph:
 
     graph = (
         SpecGraphBuilder(GRAPH_ID, model_name="Mini Multimodal VLM")
+        # Phase gating (#37): the image is encoded once, at prefill.  Phase
+        # membership is declared only through ``LayerGroup.active_in_phases``, so
+        # the ungrouped-looking vision prefix / suffix are wrapped in ``repeat=1``
+        # prefill-only "phase blocks" and the ViT stack is gated likewise.
+        .add_layer_group(
+            LayerGroup(group_id="vit_prefix", repeat=1, stage="vision",
+                       display_name="ViT Patch Embedding",
+                       active_in_phases=["prefill"])
+        )
         .add_layer_group(
             LayerGroup(group_id="vit_layer", repeat=2, stage="vision",
-                       display_name="ViT Encoder Block")
+                       display_name="ViT Encoder Block",
+                       active_in_phases=["prefill"])
+        )
+        .add_layer_group(
+            LayerGroup(group_id="vision_aligner", repeat=1, stage="vision",
+                       display_name="Multimodal Aligner",
+                       active_in_phases=["prefill"])
         )
         .add_layer_group(
             LayerGroup(group_id="decoder_layer", repeat=2, stage="decoder",
@@ -71,6 +97,7 @@ def build_simgraph() -> SimGraph:
         .add_node(
             SimNode(
                 node_id="vit_patch_embed",
+                layer_group_id="vit_prefix",
                 op_type=OpType.GEMM,
                 name="patch_embed_conv_proj",
                 inputs=[_tensor("pixel_values", ["B", 3, "IMG", "IMG"])],
@@ -212,6 +239,7 @@ def build_simgraph() -> SimGraph:
         .add_node(
             SimNode(
                 node_id="aligner_proj",
+                layer_group_id="vision_aligner",
                 op_type=OpType.GEMM,
                 name="multimodal_aligner_proj",
                 inputs=[_tensor("vit_block_out", ["M_vis", vis_h])],
@@ -224,6 +252,7 @@ def build_simgraph() -> SimGraph:
         .add_node(
             SimNode(
                 node_id="aligner_norm",
+                layer_group_id="vision_aligner",
                 op_type=OpType.NORM,
                 name="aligner_norm",
                 inputs=[_tensor("vision_embeds", ["M_vis", h])],

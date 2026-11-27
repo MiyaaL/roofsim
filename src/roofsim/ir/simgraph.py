@@ -223,6 +223,14 @@ class TensorMeta:
 
 @dataclass
 class LayerGroup:
+    """A folded block of ``repeat`` identical layers, and the IR's phase switch.
+
+    ``active_in_phases`` is the single declaration of phase membership for every
+    member node (see :meth:`SimGraph.nodes_for_phase`).  A ``repeat = 1`` group is
+    legitimate and may exist purely to gate a block to a phase (e.g. a prefill-only
+    VLM patch embedding); nodes outside every group run in all phases.
+    """
+
     group_id: str
     repeat: int
     stage: str = "decoder"
@@ -405,6 +413,9 @@ class SimGraph:
         Ungrouped nodes are phase-agnostic and always included.  Grouped nodes are
         filtered purely from each ``LayerGroup.active_in_phases`` declaration, so
         no model-, encoder-, or decoder-specific identifiers are hardcoded here.
+        Layer groups are the *only* phase switch (``docs/ARCHITECTURE.md`` §3):
+        to gate a single block (e.g. a VLM patch embedding) wrap it in a
+        ``repeat = 1`` group; there is no node-level override.
         """
         if phase not in ("prefill", "decode"):
             raise ValueError(f"phase must be 'prefill' or 'decode', got {phase!r}")

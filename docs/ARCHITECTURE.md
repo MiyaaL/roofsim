@@ -70,11 +70,11 @@ RoofSim is a **framework-agnostic LLM inference performance simulator** designed
 
 A `SimGraph` is a directed acyclic graph (DAG) with explicit **Layer-Template Folding** metadata so large models (40–128 layers) remain compact for both analytical evaluation and GUI rendering:
 
-- **`layer_groups`**: Repeated block metadata (e.g., `encoder_layer` with `repeat=20`, `decoder_layer` with `repeat=20`, `vit_block` with `repeat=32`). Nodes reference a `layer_group_id` so the GUI renders a single unfolded template (15–40 nodes) while edits/fusions automatically propagate to all `repeat` layers.
+- **`layer_groups`**: Repeated block metadata (e.g., `encoder_layer` with `repeat=20`, `decoder_layer` with `repeat=20`, `vit_block` with `repeat=32`). Nodes reference a `layer_group_id` so the GUI renders a single unfolded template (15–40 nodes) while edits/fusions automatically propagate to all `repeat` layers. **Phase membership** is declared per layer group via `active_in_phases` (`prefill` and/or `decode`); ungrouped nodes are active in every phase, and a `repeat = 1` group may be used purely to gate a block to a phase (e.g. a VLM patch embedding / aligner that runs only at prefill). Node-level phase overrides are intentionally not supported; if ever added, they may only narrow their group's phases, never widen them.
 - **`nodes` (`SimNode`)**: Typed canonical primitives (`gemm`, `grouped_gemm`, `attention`, `sparse_indexer`, `moe_router`, `moe_fused`, `norm`, `activation`, `elementwise`, `embedding`, `lm_head`, `collective`, `kv_transfer`, `memory_prefetch`, `fused_supernode`, `custom`):
   - Input/output `TensorMeta` (symbolic or concrete shapes, storage dtype vs. compute dtype, quantization recipe such as `mxfp4_g32`, `fp4_e2m1_g16`, `fp8_e4m3`, `bf16`).
   - `attributes`: Op-specific semantic parameters (e.g., `attention_kind: mha|gqa|mla|swa|sparse`, `kv_share_source_layer`, `top_k`, `n_routed_experts`, `n_shared_experts`, `collective_kind: all_reduce|all_to_all|all_gather|reduce_scatter|p2p`).
-  - `execution`: `stream_id`, `fusion_group_id`, `role` (`prefill|decode|both`), `sharding` spec.
+  - `execution`: `stream_id`, `fusion_group_id`, `sharding` spec.
   - `ui_layout`: Optional `{x, y, collapsed}` coordinates preserved round-trip for the Step 2 GUI.
 - **`edges` (`SimEdge`)**: Data or control dependencies between node ports (`tensor` vs. `control` dependency for multi-stream synchronization).
 
