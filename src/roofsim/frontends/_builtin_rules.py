@@ -318,7 +318,7 @@ def aten_rules() -> list[OpMappingRule]:
          "mean", "sum", "amax", "amin", "max", "min", "maximum", "minimum", "var", "std",
          "where", "masked_fill", "clamp", "clamp_min", "clamp_max", "triu", "tril", "cos",
          "sin", "cat", "stack", "copy", "_to_copy", "to", "type_as", "float", "half",
-         "bfloat16", "eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or",
+         "bfloat16", "long", "int", "double", "eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or",
          "logical_not", "bitwise_and", "bitwise_or", "cumsum", "repeat", "repeat_interleave",
          "erf", "square", "lerp", "addcmul", "addcdiv", "fill", "zero", "roll", "pad",
          "constant_pad_nd", "polar", "view_as_complex", "view_as_real", "bitwise_not",
@@ -471,6 +471,12 @@ def sglang_rules() -> list[OpMappingRule]:
         rules += [
             OpMappingRule(f"{ns}::*rmsnorm*", OpType.NORM, fw, match="glob",
                           default_attributes={"norm_kind": "rmsnorm"}),
+            # Per-head q/k RMSNorm kernels (in place; their outputs are the written q / k).
+            OpMappingRule(f"{ns}::*qknorm*", OpType.NORM, fw, match="glob",
+                          default_attributes={"norm_kind": "rmsnorm"}),
+            # Fused gate/up GEMM + gated activation: one GEMM over the stacked weight.
+            OpMappingRule(f"{ns}::*gemm_swiglu*", OpType.GEMM, fw, match="glob",
+                          default_attributes={"fused_activation": "silu_and_mul"}),
             OpMappingRule(f"{ns}::*_and_mul", OpType.ACTIVATION, fw, match="glob",
                           attribute_extractor=_kind_extractor("activation_kind")),
             OpMappingRule(f"{ns}::*attention*", OpType.ATTENTION, fw, match="glob"),
@@ -495,6 +501,9 @@ def sglang_rules() -> list[OpMappingRule]:
             OpMappingRule(f"{ns}::*all_to_all*", OpType.COLLECTIVE, fw, match="glob",
                           default_attributes={"collective_kind": "all_to_all"}),
         ]
+    # KV-cache writes: the KV traffic is billed on the attention node that reads the
+    # cache (as in the offline ``roofsim_capture::attention`` stub), not per write.
+    rules += _skip(["store_cache", "set_kv_buffer"], fw, namespace="sglang")
     rules += _sglang_module_rules(fw)
     rules += [
         # DeepGEMM: everything is a GEMM; the longer "*grouped*" glob wins for

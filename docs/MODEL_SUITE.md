@@ -376,7 +376,7 @@ SGLang rules: `_vllm_module_rules` next to `_sglang_module_rules`, and the
 | DeepSeek on SGLang's CPU path without yarn rope scaling | SGLang's CPU `get_rope_cpu` only accepts `deepseek_yarn`. Real V2/V3 checkpoints carry yarn, so the reduced config keeps it. |
 | Shared-expert fusion (DeepSeek, `num_fused_shared_experts > 0`) | Not exercised: SGLang disables it on the CPU path, so the shared expert is a separate dense MLP in the captured graph. |
 | Quantized checkpoints (FP8 / FP4 / AWQ / GPTQ) | Not attempted: all reduced configs are bf16. Quantized linear methods call CUDA-only kernels. |
-| Online hook (`make_roofsim_compile_backend` in a live SGLang server) | **Not attempted.** It needs a servable model with real weights; downloading weights is out of scope for this issue. |
+| Online hook (`make_roofsim_compile_backend` in a live SGLang engine) | Covered; see "Online hook" below. Only the decode path is torch-compiled by SGLang 0.5.22, so prefill is not captured online. |
 
 ### vLLM 0.34.0
 
@@ -388,7 +388,151 @@ SGLang rules: `_vllm_module_rules` next to `_sglang_module_rules`, and the
 | Sparse MLA / indexer (DeepSeek-V3.2 style) | Not in the manifest. The CPU platform rejects sparse MLA (`use_sparse`). |
 | Qwen2-VL / Qwen2.5-VL vision tower | Not attempted on vLLM. Same data-dependent `grid_thw` / `cu_seqlens` (`Tensor.tolist()`) issue as on SGLang. |
 | Fused shared experts, DP / EP all-to-all kernels | Not exercised: single rank, CPU platform, TP=1, so the DeepSeek shared expert is a separate dense MLP (as on SGLang). Deployment-level collectives are inserted by RoofSim's passes, not captured. |
-| Online hook (`make_roofsim_compile_backend` in a live vLLM server) | **Not attempted.** It needs real weights and a GPU, and all GPUs on the host are occupied. |
+| Online hook (`make_roofsim_compile_backend` in a live vLLM server) | **Not attempted.** `scripts/live_capture.py --framework vllm` is a declared hook point only; it needs a separate `roofsim-vllm` env, real weights and a GPU. |
+
+## Online hook (Issue #61)
+
+`make_roofsim_compile_backend` running inside a live SGLang engine, compared
+with the offline capture of the same model.
+
+| Item | Location |
+| :--- | :--- |
+| Runner (one GPU, idle check, fixed prompts, clean shutdown, stitching) | `scripts/live_capture.py` |
+| Stitching / folding / symbolic sizes (pure Python) | `src/roofsim/frontends/fragment_stitch.py` |
+| Fragment specs + call trace, `stitch_capture()` | `src/roofsim/frontends/runtime_hook.py` |
+| Tests | `tests/test_frontend_fragment_stitch.py` (torch-free), `tests/test_frontend_graph_break_stitch.py` (torch, CPU), `tests/live/test_live_sglang_capture.py` (GPU-gated) |
+
+```bash
+# <python> = roofsim-dev (torch 2.14.1 + SGLang 0.5.22); the GPU must have no compute process
+<python> scripts/live_capture.py --model /mnt/cpfs/zbl-cpfs-new/Models/Qwen3-1.7B --gpu 0 --out /tmp/live
+ROOFSIM_LIVE_GPU=0 <python> -m pytest tests/live -v     # skipped unless ROOFSIM_LIVE_GPU is set
+# offline capture of the same config.json (meta device, CPU)
+<python> tests/model_suite/run_capture.py --framework sglang --config <model>/config.json --out /tmp/off
+```
+
+The runner starts `sgl.Engine(tp_size=1, enable_torch_compile=True,
+torch_compile_max_bs=4, mem_fraction_static=0.3)` with
+`CUDA_VISIBLE_DEVICES=<gpu>` in its own session, injects the backend into
+every `torch.compile` call through a generated `sitecustomize.py`, generates 4
+greedy prompts x 8 tokens, shuts down, kills leftovers of that session by PID,
+and checks that none of its PIDs is left on the GPU.
+
+### Why the raw capture was fragments
+
+SGLang's decode path compiles `model.forward` once per batch size (1, 2, 4).
+Dynamo cannot trace the FlashInfer / TRT-LLM paged-attention call, so it
+breaks the graph there: every decoder layer becomes a QKV + rope fragment, a
+KV-view fragment, a KV-store fragment (which returns `q` and the paged cache
+views), then a *resume* fragment that receives the attention output from
+Dynamo's value stack, and o_proj / add+norm / gate-up / down / add+norm
+fragments. One compiled size gives 41 fragments, 255 calls per forward. 27
+KV-store fragments are recompiled once per layer, because they guard on the
+layer's KV buffer.
+
+### How the fragments are stitched
+
+1. The backend still writes one `.simgraph.json` per fragment. It also writes
+   `<id>.fragment.json`, which records which placeholders are weights, rotary
+   tables, activations or runtime state, which nodes produce each returned
+   value, and which nodes read which placeholder. It wraps the compiled
+   callable to log the identity (address, shape, stride, dtype, storage) of
+   every tensor passed in and out, for the first 20 000 calls, in
+   `calls.jsonl`. Replayed CUDA graphs never run the wrapper.
+2. `stitch_capture()` splits the call log into forwards (at every call of the
+   entry frame) and links each fragment input to the fragment output with the
+   same tensor identity. A value restored from the resume stack is only linked
+   if the immediately preceding call returned it. Otherwise its address is a
+   re-used allocation.
+3. **Graph-break boundary.** Outputs no later fragment reads went to the
+   untraced code. When a fragment then receives a tensor no fragment produced,
+   a boundary node is built from those inputs and outputs. A
+   `[tokens, heads, dim]` query plus paged caches, returning
+   `[tokens, heads, v_dim]`, becomes a canonical `attention` node, as with the
+   offline `roofsim_capture::attention` stub. Head counts come from the shapes,
+   KV heads from the in-step key. The KV cache is declared as
+   `[B, S_ctx, kv_heads*head_dim]`. Anything else becomes a `custom` node marked
+   `unrecovered` and is listed in `stitch_report.json`.
+4. The forwards for the compiled sizes are aligned node by node. Every
+   dimension or attribute equal to `k * tokens` in all of them becomes `B*S_new`.
+   `lm_head` rows are rebound to `B`, since the runtime prunes to the sampled
+   positions. Repeated layers are folded into a `LayerGroup`.
+
+Generic converter fixes needed by the live graphs, with no model names:
+* kernels that only write their arguments in place (`sglang::fused_inplace_qknorm(q, k)`,
+  `buf.copy_(logits)` inside `LogitsProcessor`) now emit nodes whose outputs are
+  the written tensors;
+* `_buffers[...]` placeholders, such as the rotary `cos_sin_cache`, are constants, as offline;
+* registry rules for `sglang::*qknorm*` (norm), `sglang::*gemm_swiglu*` (one fused GEMM),
+  `sglang::store_cache` (skipped: KV traffic is billed on the attention node) and
+  `aten::long/int/double` (cast).
+
+### Result (Qwen3-1.7B, GPU 0, 2026-11-27)
+
+Generation is correct with the hook in place:
+`' Paris. The capital of the United States'`, `' 2, 2 + 1'`, ... Engine up in
+58 s; the whole run took 66 s.
+
+| | Before (Agent A smoke test, per-fragment) | After (stitched) |
+| :--- | :--- | :--- |
+| Graphs | 41 fragments (one size) / 123 (three sizes) | 1 model graph (`model.simgraph.json`) |
+| SimNodes | 690 FX nodes in 41 fragments; 31 fragments map to 0 SimNodes, 5 to 1, 5 to 2 | 312 per forward unfolded; 15 folded (11 per layer x 28 + 4 outside) |
+| Attention | none visible | 28 `attention` nodes, `gqa` 16 q / 8 kv heads x 128, one per graph break, 0 unrecovered |
+| Layers | 27 identical 19-FX-node fragments, not grouped | `LayerGroup` `repeat = 28` (= `num_hidden_layers`) |
+| Symbolic dims | none | `B`, `S_new`, `S_ctx`, from compiled sizes 1, 2, 4 |
+| Unmapped ops | `aten::long` | none |
+
+### Online vs offline (same `config.json`)
+
+The offline capture uses the model-suite harness (meta device, CPU,
+`torch.export`) on the unmodified Qwen3-1.7B config. Both graphs simulate on
+B300 for prefill and decode in all 16 preset x strategy cells. TP inserts
+2 all-reduces per layer (56) in both.
+
+| Metric | Online (stitched) | Offline | Match / reason |
+| :--- | :--- | :--- | :--- |
+| Layer repeat | 28 | 28 | yes |
+| Weight bytes | 3 441 149 952 | 3 441 149 952 | yes (tied embedding counted once) |
+| Symbolic dims | `B, S_new, S_ctx` | `B, S_new, S_ctx` | yes |
+| Attention | `gqa` 16 / 8 x 128 | `gqa` 16 / 8 x 128 | yes |
+| Per layer: gemm | 4 | 4 | yes; online the gate/up GEMM is `cutedsl_dual_gemm_swiglu` (weight `[12288, 2048]`), offline `aten::linear` |
+| Per layer: activation | 0 | 1 | **no**: SwiGLU is fused into the gate/up GEMM kernel online; offline it is a separate `SiluAndMul` |
+| Per layer: norm | 3 | 4 | **no**: online one `fused_inplace_qknorm` kernel normalises q and k together; offline `q_norm` and `k_norm` are two `RMSNorm` calls |
+| Per layer: elementwise | 3 (rope + 2 residual adds) | 3 | yes |
+| Per layer: attention | 1 | 1 | yes |
+| Outside layers | embedding, norm, cast, lm_head | same | yes |
+| B300 step, TP=1, preset `none` | prefill (B=1, S=1024) 1701.6 us; decode (B=8, ctx=1024) 630.1 us | 1833.7 us; 631.5 us | prefill is 7 % faster online because of the two fusions below: no separate SwiGLU (`[T, 12288]` read / `[T, 6144]` write) and one q/k norm node instead of two. Both are memory-bound nodes. Decode is weight-bound and agrees within 0.3 % |
+
+The two mismatches are real runtime fusions on this GPU (SM100 CuTe-DSL dual
+GEMM, fused qk-norm). They are not capture errors. The online graph describes
+the kernels SGLang actually launches.
+
+### What is not recovered
+
+* **Prefill is not compiled by SGLang.** With `enable_torch_compile` only the
+  decode path (batch sizes <= `torch_compile_max_bs`) goes through
+  `torch.compile`. Prefill runs through the breakable CUDA-graph backend, and
+  `tc_piecewise` prefill is rejected by this SGLang version
+  (`--cuda-graph-backend-prefill=tc_piecewise` is not allowed). The model
+  graph comes from decode forwards. It is still a full step graph: QKV, rope,
+  attention with KV cache, MLP, lm_head. Its token axis is the symbolic
+  `B*S_new`, so the same graph is simulated for prefill. Kernel choices
+  specific to prefill (chunked / ragged prefill attention) are not observed.
+* **Attention internals.** The attention kernel is untraceable by definition.
+  Its node is rebuilt from the boundary's inputs and outputs: heads, head
+  dim, KV cache. Kernel-specific parameters (page size, split-k) are not
+  recorded. The paged pool views (`[pages, kv_heads, page, dim]`) are replaced
+  by the canonical `[B, S_ctx, kv_heads*head_dim]` declaration.
+* **Concrete compiled sizes only.** SGLang compiles the decode forward with
+  static shapes per batch size, so the symbolic form is inferred from
+  (1, 2, 4) by the `k * tokens` rule. A runtime compiling with a single size
+  keeps concrete shapes; the report warns `only one compiled size`.
+  `S_ctx` never appears in a compiled graph: it comes only from the canonical
+  cache declaration.
+* **Runtime state** (positions, KV pool, logits buffer, `out_cache_loc`) are
+  external inputs (60 per forward), not nodes. The KV-cache write
+  (`store_cache`) is skipped, as offline.
+* Fragments of other compiled frames (none in this run) are reported under
+  `other_structures` rather than merged.
 
 ## Known issues found by the suite
 

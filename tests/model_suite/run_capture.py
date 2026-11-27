@@ -4,11 +4,14 @@ Usage::
 
     python tests/model_suite/run_capture.py --framework sglang --family <id> [--family ...] --out <dir>
     python tests/model_suite/run_capture.py --framework sglang --scaling --out <dir>
+    python tests/model_suite/run_capture.py --framework sglang --config <model>/config.json --out <dir>
 
 Writes ``<dir>/<family>.capture.json`` (see ``sglang_harness.capture_family``)
 or, for ``--scaling``, ``<dir>/scaling.json`` with the reduced and full-size
 captures.  A family that fails writes ``{"error": ..., "traceback": ...}`` so
-the caller can report it instead of silently skipping.  Must run in a fresh
+the caller can report it instead of silently skipping.  ``--config`` captures
+an arbitrary HuggingFace ``config.json`` (e.g. a real checkpoint's, for the
+online-hook comparison of Issue #61) to ``<dir>/<config id>.capture.json``.  Must run in a fresh
 interpreter (SGLang reads platform flags at import time).
 """
 
@@ -52,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--framework", default="sglang")
     parser.add_argument("--family", action="append", default=[])
     parser.add_argument("--scaling", action="store_true")
+    parser.add_argument("--config", action="append", default=[], help="HuggingFace config.json to capture")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     out = Path(args.out)
@@ -65,6 +69,15 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - reported to the parent test
             result = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
         _write(out / f"{fid}.capture.json", result)
+    for path in args.config:
+        config = json.loads(Path(path).read_text(encoding="utf-8"))
+        cid = Path(path).resolve().parent.name or "config"
+        family = {"id": cid, "model_class": (config.get("architectures") or ["?"])[0], "config": config}
+        try:
+            result = harness.capture_family(family, doc["capture"])
+        except Exception as exc:  # noqa: BLE001
+            result = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
+        _write(out / f"{cid}.capture.json", result)
     if args.scaling:
         spec = doc["scaling_check"]
         base = manifest.family(doc, spec["family"])
