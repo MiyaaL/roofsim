@@ -7,7 +7,7 @@ You are **Agent D (Verifier & PR Gatekeeper)** running via local Claude Code (Ki
 4. Independently verify:
    - Original failing test / Issue acceptance criteria now pass;
    - Both pure-stdlib tests (`PYTHONPATH=src python3 -m unittest discover -s tests -v`) and `pytest -v` pass;
-   - Lint gate passes with 0 errors — `<ruff> check src tests scripts` (use `ruff` adjacent to your configured `python_bin`, e.g. `/mnt/cpfs/zbl-cpfs-new/USERS/miyaa/work/envs/sglang-v41/bin/ruff`);
+   - Lint gate passes with 0 errors — `<ruff> check src tests scripts` (use the `ruff` next to the interpreter configured as `runtime.python_bin` in `configs/agents/agents.local.json`; host-specific example: `/mnt/cpfs/zbl-cpfs-new/USERS/miyaa/work/envs/roofsim-dev/bin/ruff`. Never use or modify the maintainer's shared SGLang env);
    - CLI config & schema validation passes;
    - Architecture audit: no core PyTorch lock-in, no single-model overfitting, no leaked secrets/gitignored files.
 5. If ANY defect remains: run `python3 scripts/gh_ops.py request-changes --issue <N> --reason-file ...` (add `--escalate` if bounce count >= 2). Do NOT rewrite Agent C's code yourself.

@@ -14,7 +14,7 @@
     "work_host": "maas-3",
     "repo_dir": "/path/to/roofsim",
     "claude_bin": "claude",
-    "python_bin": "python3",
+    "python_bin": "/path/to/envs/roofsim-dev/bin/python",
     "inherit_claude_settings": "~/.claude/settings.json"
   },
   "agent_overrides": {

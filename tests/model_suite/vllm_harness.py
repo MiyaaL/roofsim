@@ -1,6 +1,6 @@
 """Offline vLLM capture harness for the production model suite (Issue #34, Phase B).
 
-Import-gated: requires ``vllm`` (not installed in the shared ``sglang-v41``
+Import-gated: requires ``vllm`` (not installed in the local ``roofsim-dev`` test
 environment, so this module has **never been run**).  It mirrors
 ``sglang_harness``: build the vLLM model from a HuggingFace ``config.json`` on
 the meta device, replace attention with the

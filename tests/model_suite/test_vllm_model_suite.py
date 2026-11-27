@@ -3,7 +3,7 @@
 Same assertions as the SGLang suite (:class:`ModelSuiteMixin`) over
 ``configs/model_suite/vllm.json``, driven by ``vllm_harness``.  Import-gated:
 skips unless both ``torch`` and ``vllm`` are importable.  vLLM is not
-installed in the shared ``sglang-v41`` environment, so this suite has not
+installed in the local ``roofsim-dev`` test environment, so this suite has not
 been run yet (see ``docs/MODEL_SUITE.md``).
 """
 

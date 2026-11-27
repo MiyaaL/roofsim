@@ -19,8 +19,10 @@ prefill and one decode step, then lowered and simulated.
 ## Running
 
 ```bash
-# with torch + sglang (sglang-v41 env); ~70 s, one subprocess per family, in parallel
-/mnt/cpfs/zbl-cpfs-new/USERS/miyaa/work/envs/sglang-v41/bin/python -m pytest -o addopts="" tests/model_suite -v
+# <python> = an interpreter with torch + sglang, e.g. the dedicated roofsim-dev env
+# (README "Local test environment"; agents: runtime.python_bin in configs/agents/agents.local.json)
+# ~70 s, one subprocess per family, in parallel
+<python> -m pytest -o addopts="" tests/model_suite -v
 # coverage JSON used for the tables below
 ROOFSIM_SGLANG_SUITE_REPORT=/tmp/sglang_coverage.json <python> -m pytest tests/model_suite
 # one family by hand (writes <out>/<family>.capture.json with graphs + capture reports)
@@ -188,7 +190,7 @@ possible).
 | DeepSeek on SGLang's CPU path without yarn rope scaling | SGLang's CPU `get_rope_cpu` only accepts `deepseek_yarn`. Real V2/V3 checkpoints carry yarn, so the reduced config keeps it. |
 | Shared-expert fusion (DeepSeek, `num_fused_shared_experts > 0`) | Not exercised: SGLang disables it on the CPU path, so the shared expert is a separate dense MLP in the captured graph. |
 | Quantized checkpoints (FP8 / FP4 / AWQ / GPTQ) | Not attempted: all reduced configs are bf16. Quantized linear methods call CUDA-only kernels. |
-| **vLLM (Phase B)** | **Not installed** in `sglang-v41`, and installing it there is out of scope. The manifest (`configs/model_suite/vllm.json`, `"verified": false`) and an import-gated harness exist, but the harness has **never run**. An isolated environment is needed (Agent A decision). |
+| **vLLM (Phase B)** | **Not installed** in the local test environment (`roofsim-dev`, see README "Local test environment"). The manifest (`configs/model_suite/vllm.json`, `"verified": false`) and an import-gated harness exist, but the harness has **never run**. An isolated environment is needed (Agent A decision). |
 | Online hook (`make_roofsim_compile_backend` in a live SGLang server) | **Not attempted.** It needs a servable model with real weights; downloading weights is out of scope for this issue. |
 
 ## Known issues found by the suite
