@@ -226,6 +226,42 @@ export function moveGraphNodes(g: GraphDoc, positions: ReadonlyMap<string, XY>):
   };
 }
 
+function stripXY(ui: UiLayout | undefined): UiLayout | undefined {
+  if (!ui || (!('x' in ui) && !('y' in ui))) return ui;
+  const rest: UiLayout = { ...ui };
+  delete rest.x;
+  delete rest.y;
+  return Object.keys(rest).length ? rest : undefined;
+}
+
+function withUi<T extends { ui_layout?: UiLayout }>(o: T, ui: UiLayout | undefined): T {
+  if (ui === o.ui_layout) return o;
+  const next = { ...o };
+  if (ui) next.ui_layout = ui;
+  else delete next.ui_layout;
+  return next;
+}
+
+/** True when any node or layer group stores a `ui_layout` position. */
+export function hasStoredPositions(g: GraphDoc): boolean {
+  const has = (ui: UiLayout | undefined) => !!ui && ('x' in ui || 'y' in ui);
+  return g.nodes.some((n) => has(n.ui_layout)) || g.layer_groups.some((lg) => has(lg.ui_layout));
+}
+
+/**
+ * "Reset layout" (issue #51): drop every stored `ui_layout` position (other
+ * `ui_layout` keys such as `collapsed` are kept) so the group-aware auto-layout
+ * applies again. Returns `g` itself when there is nothing to reset.
+ */
+export function resetGraphLayout(g: GraphDoc): GraphDoc {
+  if (!hasStoredPositions(g)) return g;
+  return {
+    ...g,
+    nodes: g.nodes.map((n) => withUi(n, stripXY(n.ui_layout))),
+    layer_groups: g.layer_groups.map((lg) => withUi(lg, stripXY(lg.ui_layout))),
+  };
+}
+
 export function setGroupCollapsed(g: GraphDoc, groupId: string, collapsed: boolean): GraphDoc {
   if (!g.layer_groups.some((lg) => lg.group_id === groupId)) return g;
   return {

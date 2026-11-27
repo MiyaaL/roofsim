@@ -46,7 +46,11 @@ export function graphFlow(
       zIndex: g.collapsed ? 1 : -1,
       selectable: false,
       draggable: true,
-      style: { width: g.width, height: g.height },
+      // Issue #51: an expanded group moves only by its header; its body lets
+      // pointer events through to the pane, so a drag there pans the canvas.
+      // A collapsed card is node-sized and stays draggable as a whole.
+      ...(g.collapsed ? {} : { dragHandle: '.group-head' }),
+      style: g.collapsed ? { width: g.width, height: g.height } : { width: g.width, height: g.height, pointerEvents: 'none' as const },
       data: {
         groupId: g.id,
         title: g.group.display_name ?? g.id,

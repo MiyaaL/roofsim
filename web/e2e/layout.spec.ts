@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
-import { graphGeometry, graphViolations, inspectorGeometry, intersects, labelGeometry, loadGraphSample, minRenderedFontPx, openStudio, openTab, panelGeometry, run, trackErrors, waitForGraph } from './studio';
+import { expandedGroupTitles, graphGeometry, graphViolations, inspectorGeometry, intersects, labelGeometry, loadGraphSample, minRenderedFontPx, openStudio, openTab, panelGeometry, revealInCanvas, run, setGroupCollapsed, trackErrors, waitForFlow, waitForGraph } from './studio';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Every bundled sample graph (the same directory `/api/v1/samples` lists). */
@@ -84,16 +84,21 @@ for (const sample of SAMPLE_GRAPHS) {
     expect(graphViolations(geo), 'source view').toEqual([]);
     await shot(page, info, `graph-${sample}-source`);
 
-    // Every group collapsed.
+    // Every group collapsed, one at a time: each click waits for its own group's button to
+    // flip before the next one (issue #53), and groups are addressed by title, not position.
     const nGroups = geo.groups.length;
-    for (let i = 0; i < nGroups; i++) await page.getByRole('button', { name: /^Collapse / }).first().click();
+    const titles = await expandedGroupTitles(page);
+    expect(titles, 'one Collapse button per group').toHaveLength(nGroups);
+    for (const t of titles) await setGroupCollapsed(page, t, true);
     await expect(page.getByRole('button', { name: /^Expand / })).toHaveCount(nGroups);
+    await expect(page.getByRole('button', { name: /^Collapse / })).toHaveCount(0);
     await waitForGraph(page);
     geo = await graphGeometry(page);
     expect(geo.groups.every((g) => g.collapsed)).toBe(true);
     expect(graphViolations(geo), 'collapsed groups').toEqual([]);
-    for (let i = 0; i < nGroups; i++) await page.getByRole('button', { name: /^Expand / }).first().click();
+    for (const t of titles) await setGroupCollapsed(page, t, false);
     await expect(page.getByRole('button', { name: /^Collapse / })).toHaveCount(nGroups);
+    await expect(page.getByRole('button', { name: /^Expand / })).toHaveCount(0);
 
     // Lowered view (supernodes, API-created kv_transfer).
     await page.getByRole('radio', { name: /Lowered/ }).click();
@@ -114,7 +119,10 @@ for (const sample of SAMPLE_GRAPHS) {
     // Check every simulated row (prefill / decode have different op tables).
     const rows = await page.getByTestId('result-row').count();
     for (let i = 0; i < rows; i++) {
-      await page.getByRole('button', { name: `Show row ${i + 1}` }).click();
+      const show = page.getByRole('button', { name: `Show row ${i + 1}`, exact: true });
+      await show.click();
+      // Wait for the row switch to render before reading geometry (issue #53).
+      await expect(page.locator('tr', { has: show })).toHaveAttribute('aria-selected', 'true');
       await expect(page.getByTestId('op-breakdown')).toBeVisible();
       const geo = await inspectorGeometry(page);
       expect(geo.overflow, 'elements drawn outside their panel').toEqual([]);
@@ -151,7 +159,8 @@ for (const sample of SAMPLE_GRAPHS) {
     await check('source view');
     await shot(page, info, `labels-${sample}`);
     // Collapsed cards carry their title too.
-    await page.getByRole('button', { name: /^Collapse / }).first().click();
+    const [first] = await expandedGroupTitles(page);
+    await setGroupCollapsed(page, first!, true);
     await expect(page.getByRole('button', { name: /^Expand / })).toHaveCount(1);
     await check('first group collapsed');
   });
@@ -178,7 +187,7 @@ test('Canvas 1 is readable at first paint; self-links render as a labelled, sele
   await openStudio(page);
   await openTab(page, /Canvas 1/);
   const canvas = page.getByTestId('cluster-canvas');
-  await expect(canvas.locator('[data-testid=cluster-node]').first()).toBeVisible();
+  await waitForFlow(page, 'cluster-canvas');
   const f = await minRenderedFontPx(page, 'cluster-canvas', '[data-testid=cluster-node], [data-testid=cluster-node] *');
   expect(f.min, `smallest node text at zoom ${f.zoom.toFixed(2)}`).toBeGreaterThanOrEqual(10);
 
@@ -246,4 +255,43 @@ test('export buttons use an inline SVG icon (no font glyph)', async ({ page }) =
     await expect(b.locator('svg.btn-icon')).toHaveCount(1);
     expect(await b.textContent()).not.toMatch(/[⤓�]/);
   }
+});
+
+// Issue #53, item 4: user-level collapse / expand behaviour. A real double click on a group's
+// button is two toggles (collapse, then expand again, because the card that replaces the box
+// carries the Expand button at the same spot), and each toggle is applied exactly once — no
+// lost or duplicated edit. A group whose header starts below the visible canvas is reached by
+// panning, as a user would, and then toggles normally.
+test('Canvas 2 group toggles are applied exactly once per click, including off-screen groups', async ({ page }) => {
+  await openStudio(page);
+  await loadGraphSample(page, 'mini_mla_sparse');
+  await openTab(page, /Canvas 2/);
+  await waitForGraph(page);
+  const titles = await expandedGroupTitles(page);
+  expect(titles.length).toBeGreaterThanOrEqual(3);
+  const canvas = page.getByTestId('graph-canvas');
+  const flow = (await canvas.locator('.react-flow').boundingBox())!;
+  const last = titles[titles.length - 1]!;
+  const lastBtn = canvas.getByRole('button', { name: `Collapse ${last}`, exact: true });
+  // Precondition of the off-screen case: the last group header is outside the visible canvas.
+  expect((await lastBtn.boundingBox())!.y).toBeGreaterThan(flow.y + flow.height);
+  await setGroupCollapsed(page, last, true);
+  await setGroupCollapsed(page, last, false);
+
+  // Two quick clicks on the same spot: collapse, then expand — the document ends where it began
+  // and Undo steps back through both edits one at a time.
+  const first = titles[0]!;
+  const btn = canvas.getByRole('button', { name: `Collapse ${first}`, exact: true });
+  await revealInCanvas(page, 'graph-canvas', btn);
+  const b = (await btn.boundingBox())!;
+  await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+  await expect(canvas.getByRole('button', { name: `Expand ${first}`, exact: true })).toHaveCount(1);
+  await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+  await expect(canvas.getByRole('button', { name: `Collapse ${first}`, exact: true })).toHaveCount(1);
+  expect(await expandedGroupTitles(page)).toEqual(titles);
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(canvas.getByRole('button', { name: `Expand ${first}`, exact: true })).toHaveCount(1);
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(canvas.getByRole('button', { name: `Collapse ${first}`, exact: true })).toHaveCount(1);
+  expect(await expandedGroupTitles(page)).toEqual(titles);
 });

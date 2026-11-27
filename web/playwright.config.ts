@@ -42,6 +42,7 @@ export default defineConfig({
   outputDir: './test-results',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
+  // Deliberately 0 locally and in CI: a flaky test is a bug to fix, never to retry away (#53).
   retries: 0,
   workers: process.env.CI ? 2 : 4,
   timeout: 60_000,

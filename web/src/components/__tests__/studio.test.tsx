@@ -108,6 +108,28 @@ describe('Studio shell', () => {
     await waitEdges(canvas, 3);
   });
 
+  it('Canvas 2: group bodies are click-through, headers drag; Reset layout clears positions and is undoable (issue #51)', async () => {
+    const user = userEvent.setup();
+    const { store } = await loaded();
+    const canvas = await openGraph(user);
+    await waitFor(() => expect(within(canvas).getAllByTestId('layer-group').length).toBeGreaterThan(0));
+    for (const box of canvas.querySelectorAll<HTMLElement>('.react-flow__node-groupBox')) {
+      expect(box.style.pointerEvents).toBe('none');
+      expect(box.querySelector<HTMLElement>('.group-head')!.style.pointerEvents).toBe('all');
+    }
+    const reset = within(canvas).getByRole('button', { name: 'Reset layout' });
+    expect(reset).toBeDisabled();
+    const before = store.getState().docs().graph!;
+    const id = before.nodes[0]!.node_id;
+    act(() => store.getState().edit('graph', (g) => ({ ...g, nodes: g.nodes.map((n) => (n.node_id === id ? { ...n, ui_layout: { x: 5, y: 7 } } : n)) })));
+    await waitFor(() => expect(reset).toBeEnabled());
+    await user.click(reset);
+    expect(store.getState().docs().graph!.nodes.find((n) => n.node_id === id)!.ui_layout).toBeUndefined();
+    expect(reset).toBeDisabled();
+    act(() => store.getState().undo());
+    expect(store.getState().docs().graph!.nodes.find((n) => n.node_id === id)!.ui_layout).toEqual({ x: 5, y: 7 });
+  });
+
   it('Canvas 2 lowered view shows the API-lowered graph for the role', async () => {
     const user = userEvent.setup();
     const { calls } = await loaded();
