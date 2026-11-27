@@ -1,5 +1,5 @@
 /** Shared helpers for the Studio real-browser layout tests. */
-import { expect, type Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
 
 export type Box = { x: number; y: number; width: number; height: number };
 
@@ -26,10 +26,22 @@ export async function openStudio(page: Page): Promise<void> {
   await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeEnabled();
 }
 
+/**
+ * Load a graph sample from the Samples menu and wait until it is the current document.
+ * Closing the menu is not enough: the sample is fetched asynchronously, so without this
+ * a following Run / Canvas 2 read could still see the previous graph.
+ */
 export async function loadGraphSample(page: Page, name: string): Promise<void> {
+  const fetched = page.waitForResponse((r) => new URL(r.url()).pathname === `/api/v1/samples/graphs/${name}` && r.request().method() === 'GET');
   await page.getByRole('button', { name: /Samples/ }).click();
   await page.getByRole('menu', { name: 'Load sample' }).getByRole('menuitem', { name, exact: true }).first().click();
   await expect(page.getByRole('menu', { name: 'Load sample' })).toHaveCount(0);
+  const res = await fetched;
+  expect(res.ok(), `GET sample ${name}`).toBe(true);
+  await res.finished();
+  // Loading a sample is an undoable edit: Undo turns on once the document is committed
+  // (openStudio starts from a reset history, where it is off).
+  await expect(page.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
 }
 
 /** Press Run and wait for the results (checked on the Inspector tab, which is then left open). */
@@ -45,22 +57,103 @@ export async function openTab(page: Page, name: RegExp): Promise<void> {
   await expect(page.getByRole('tab', { name })).toHaveAttribute('aria-selected', 'true');
 }
 
-/** Wait until React Flow has measured and shown every node on Canvas 2. */
-export async function waitForGraph(page: Page): Promise<void> {
-  const canvas = page.getByTestId('graph-canvas');
+/** Wait until React Flow has measured and shown every node of the canvas `testId` and its viewport is still. */
+export async function waitForFlow(page: Page, testId: string): Promise<void> {
+  const canvas = page.getByTestId(testId);
   await expect(canvas.locator('.react-flow__node').first()).toBeVisible();
   await expect
     .poll(() => canvas.evaluate((el) => [...el.querySelectorAll<HTMLElement>('.react-flow__node')].every((n) => getComputedStyle(n).visibility !== 'hidden')))
     .toBe(true);
-  // Let fitView / layout settle (positions stable across two animation frames).
+  // Let fitView / layout settle: every node rect (viewport transform included) is unchanged
+  // across two animation frames. Measured in the page, so no fixed sleep is involved.
   await expect
-    .poll(async () => {
-      const read = () => canvas.evaluate((el) => [...el.querySelectorAll('.react-flow__node')].map((n) => JSON.stringify(n.getBoundingClientRect())).join('|'));
-      const a = await read();
-      await page.waitForTimeout(100);
-      return a === (await read());
-    })
+    .poll(() =>
+      canvas.evaluate(
+        (el) =>
+          new Promise<boolean>((resolve) => {
+            const read = () => [...el.querySelectorAll('.react-flow__node')].map((n) => JSON.stringify(n.getBoundingClientRect())).join('|');
+            const a = read();
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(a === read())));
+          }),
+      ),
+    )
     .toBe(true);
+}
+
+/** Wait until React Flow has measured and shown every node on Canvas 2. */
+export function waitForGraph(page: Page): Promise<void> {
+  return waitForFlow(page, 'graph-canvas');
+}
+
+/**
+ * Pan the React Flow canvas `testId` (by dragging empty pane, as a user would) until
+ * `target` lies fully inside the visible flow area, away from its edges.
+ *
+ * Needed before clicking anything inside a canvas: an element outside the visible area
+ * cannot be clicked reliably. Playwright scrolls the `overflow: hidden` `.react-flow`
+ * wrapper to reach it and React Flow immediately undoes that scroll, so the pointer
+ * events land on the pane (lost click) or the action retries until the test times out
+ * (issue #53).
+ */
+export async function revealInCanvas(page: Page, testId: string, target: Locator): Promise<void> {
+  const flow = page.getByTestId(testId).locator('.react-flow');
+  const MARGIN = 48;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const f = await flow.boundingBox();
+    const t = await target.boundingBox();
+    if (!f || !t) throw new Error(`revealInCanvas: ${!f ? 'canvas' : 'target'} has no box`);
+    const inside = t.x >= f.x + MARGIN && t.y >= f.y + MARGIN && t.x + t.width <= f.x + f.width - MARGIN && t.y + t.height <= f.y + f.height - MARGIN;
+    if (inside) return;
+    // Wanted translation: bring the target's centre to the canvas centre.
+    const want = { x: f.x + f.width / 2 - (t.x + t.width / 2), y: f.y + f.height / 2 - (t.y + t.height / 2) };
+    // Grab a point of bare pane (no node / edge / control on top) that leaves the most room
+    // to drag in the wanted direction without leaving the canvas.
+    const start = await flow.evaluate((el, w) => {
+      const r = el.getBoundingClientRect();
+      let best: { x: number; y: number; room: number } | null = null;
+      for (let y = r.top + 8; y < r.bottom - 8; y += 12)
+        for (let x = r.left + 8; x < r.right - 8; x += 12) {
+          const hit = document.elementFromPoint(x, y);
+          if (!hit?.classList.contains('react-flow__pane')) continue;
+          const rx = w.x > 0 ? r.right - 8 - x : x - r.left - 8;
+          const ry = w.y > 0 ? r.bottom - 8 - y : y - r.top - 8;
+          const room = Math.min(Math.abs(w.x) > 1 ? rx : Infinity, Math.abs(w.y) > 1 ? ry : Infinity);
+          if (!best || room > best.room) best = { x, y, room };
+        }
+      return best;
+    }, want);
+    if (!start) throw new Error('revealInCanvas: no free pane area to drag');
+    const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+    const end = { x: clamp(start.x + want.x, f.x + 8, f.x + f.width - 8), y: clamp(start.y + want.y, f.y + 8, f.y + f.height - 8) };
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(end.x, end.y, { steps: 8 });
+    await page.mouse.up();
+  }
+  throw new Error('revealInCanvas: target still outside the visible canvas after panning');
+}
+
+/**
+ * Collapse (or expand) the Canvas 2 layer group titled `title` and wait for the result:
+ * the group's own button flips from "Collapse <title>" to "Expand <title>" (or back).
+ * Groups are addressed by accessible name, never by position, so a re-render between two
+ * calls cannot redirect a click to another group.
+ */
+export async function setGroupCollapsed(page: Page, title: string, collapse: boolean): Promise<void> {
+  const canvas = page.getByTestId('graph-canvas');
+  const from = canvas.getByRole('button', { name: `${collapse ? 'Collapse' : 'Expand'} ${title}`, exact: true });
+  const to = canvas.getByRole('button', { name: `${collapse ? 'Expand' : 'Collapse'} ${title}`, exact: true });
+  await expect(from).toHaveCount(1);
+  await revealInCanvas(page, 'graph-canvas', from);
+  await from.click();
+  await expect(to).toHaveCount(1);
+  await expect(from).toHaveCount(0);
+}
+
+/** Titles of the Canvas 2 layer groups that are currently expanded (from their "Collapse <title>" buttons). */
+export async function expandedGroupTitles(page: Page): Promise<string[]> {
+  const labels = await page.getByTestId('graph-canvas').getByRole('button', { name: /^Collapse / }).evaluateAll((bs) => bs.map((b) => b.getAttribute('aria-label') ?? ''));
+  return labels.map((l) => l.replace(/^Collapse /, ''));
 }
 
 export interface PanelGeometry {
