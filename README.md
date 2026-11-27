@@ -68,7 +68,9 @@ $PY -m pip check
 - **Installed:** RoofSim (editable) with `dev,server,yaml,schema`, `openpyxl` (enables the
   xlsx cell-value test), `sglang` + `torch` (enables the FX frontend tests and
   `tests/model_suite`, see [docs/MODEL_SUITE.md](docs/MODEL_SUITE.md)).
-- **Not installed:** vLLM — the 9 vLLM model-suite tests skip.
+- **Not installed:** vLLM. The 10 vLLM model-suite tests skip here; they run in a
+  separate `roofsim-vllm` env (`vllm==0.34.0`), see
+  [docs/MODEL_SUITE.md](docs/MODEL_SUITE.md#running-the-vllm-suite).
 - Run: `$PY -m pytest` and `/path/to/envs/roofsim-dev/bin/ruff check src tests scripts`.
 - **Agents** get this env through `runtime.python_bin` in the gitignored
   `configs/agents/agents.local.json` (template: `configs/agents/agents.local.example.json`);

@@ -1,10 +1,11 @@
-"""vLLM production model compatibility suite (Milestone M4-01 Phase B, Issue #34).
+"""vLLM production model compatibility suite (Milestone M4-01 Phase B, Issues #34, #58).
 
 Same assertions as the SGLang suite (:class:`ModelSuiteMixin`) over
-``configs/model_suite/vllm.json``, driven by ``vllm_harness``.  Import-gated:
-skips unless both ``torch`` and ``vllm`` are importable.  vLLM is not
-installed in the local ``roofsim-dev`` test environment, so this suite has not
-been run yet (see ``docs/MODEL_SUITE.md``).
+``configs/model_suite/vllm.json``, driven by ``vllm_harness``, plus the
+cross-framework comparison against the committed SGLang reference summary.
+Import-gated: skips unless both ``torch`` and ``vllm`` are importable.  It
+runs in the isolated ``roofsim-vllm`` environment (vLLM 0.34.0); it skips in
+``roofsim-dev`` and on CI (see ``docs/MODEL_SUITE.md``).
 """
 
 from __future__ import annotations

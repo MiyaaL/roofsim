@@ -1,0 +1,336 @@
+{
+ "families": {
+  "deepseek_v3_mla_moe": {
+   "model_class": "DeepseekV3ForCausalLM",
+   "param_bytes": 8603488,
+   "phases": {
+    "decode": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 8,
+      "lm_head": 0,
+      "moe_fused": 1,
+      "moe_router": 1,
+      "norm": 4
+     },
+     "ops": {
+      "attention": 4,
+      "embedding": 1,
+      "gemm_w": 31,
+      "lm_head": 1,
+      "moe_fused": 3,
+      "moe_router": 3,
+      "norm": 17
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 8603488.0
+    },
+    "prefill": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 7,
+      "lm_head": 0,
+      "moe_fused": 1,
+      "moe_router": 1,
+      "norm": 4
+     },
+     "ops": {
+      "attention": 4,
+      "embedding": 1,
+      "gemm_w": 27,
+      "lm_head": 1,
+      "moe_fused": 3,
+      "moe_router": 3,
+      "norm": 17
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 8603488.0
+    }
+   }
+  },
+  "gemma3_vlm": {
+   "model_class": "Gemma3ForConditionalGeneration",
+   "param_bytes": 5753344,
+   "phases": {
+    "decode": {
+     "block_ops": {
+      "attention": 2,
+      "embedding": 0,
+      "gemm_w": 8,
+      "lm_head": 0,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 12
+     },
+     "ops": {
+      "attention": 4,
+      "embedding": 1,
+      "gemm_w": 16,
+      "lm_head": 1,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 25
+     },
+     "repeats": [
+      2
+     ],
+     "weight_bytes": 4989952.0
+    },
+    "prefill": {
+     "block_ops": {
+      "attention": 2,
+      "embedding": 0,
+      "gemm_w": 8,
+      "lm_head": 0,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 12
+     },
+     "ops": {
+      "attention": 6,
+      "embedding": 2,
+      "gemm_w": 26,
+      "lm_head": 1,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 31
+     },
+     "repeats": [
+      2,
+      2
+     ],
+     "weight_bytes": 5753344.0
+    }
+   }
+  },
+  "llama_dense_gqa": {
+   "model_class": "LlamaForCausalLM",
+   "param_bytes": 4394496,
+   "phases": {
+    "decode": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 4,
+      "lm_head": 0,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 2
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 12,
+      "lm_head": 1,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 7
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 4394496.0
+    },
+    "prefill": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 4,
+      "lm_head": 0,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 2
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 12,
+      "lm_head": 1,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 7
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 4394496.0
+    }
+   }
+  },
+  "mixtral_sparse_moe": {
+   "model_class": "MixtralForCausalLM",
+   "param_bytes": 11484672,
+   "phases": {
+    "decode": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 3,
+      "lm_head": 0,
+      "moe_fused": 1,
+      "moe_router": 1,
+      "norm": 2
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 9,
+      "lm_head": 1,
+      "moe_fused": 3,
+      "moe_router": 3,
+      "norm": 7
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 11484672.0
+    },
+    "prefill": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 3,
+      "lm_head": 0,
+      "moe_fused": 1,
+      "moe_router": 1,
+      "norm": 2
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 9,
+      "lm_head": 1,
+      "moe_fused": 3,
+      "moe_router": 3,
+      "norm": 7
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 11484672.0
+    }
+   }
+  },
+  "qwen2_dense_gqa_tied": {
+   "model_class": "Qwen2ForCausalLM",
+   "param_bytes": 3872512,
+   "phases": {
+    "decode": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 4,
+      "lm_head": 0,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 2
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 12,
+      "lm_head": 1,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 7
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 3872512.0
+    },
+    "prefill": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 4,
+      "lm_head": 0,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 2
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 12,
+      "lm_head": 1,
+      "moe_fused": 0,
+      "moe_router": 0,
+      "norm": 7
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 3872512.0
+    }
+   }
+  },
+  "qwen3_moe_sparse_moe": {
+   "model_class": "Qwen3MoeForCausalLM",
+   "param_bytes": 6766464,
+   "phases": {
+    "decode": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 3,
+      "lm_head": 0,
+      "moe_fused": 1,
+      "moe_router": 1,
+      "norm": 4
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 9,
+      "lm_head": 1,
+      "moe_fused": 3,
+      "moe_router": 3,
+      "norm": 13
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 6766464.0
+    },
+    "prefill": {
+     "block_ops": {
+      "attention": 1,
+      "embedding": 0,
+      "gemm_w": 3,
+      "lm_head": 0,
+      "moe_fused": 1,
+      "moe_router": 1,
+      "norm": 4
+     },
+     "ops": {
+      "attention": 3,
+      "embedding": 1,
+      "gemm_w": 9,
+      "lm_head": 1,
+      "moe_fused": 3,
+      "moe_router": 3,
+      "norm": 13
+     },
+     "repeats": [
+      3
+     ],
+     "weight_bytes": 6766464.0
+    }
+   }
+  }
+ },
+ "framework": "sglang",
+ "schema": "roofsim.model_suite.summary/v1",
+ "tested_with": {
+  "sglang": "0.5.22",
+  "torch": "2.14.1",
+  "transformers": "5.19.0"
+ }
+}

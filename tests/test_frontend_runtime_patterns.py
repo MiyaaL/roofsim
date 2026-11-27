@@ -4,7 +4,7 @@ Tiny CPU / meta modules reproducing, without SGLang, each pattern found in the
 production captures: module-scope collapsing (``module::`` rules) with a fused
 residual-add norm, rotary tables shared across layers, in-place ``out=``
 writes, autocast / grad-mode wrappers, re-laid-out weights and the
-``roofsim_capture::attention`` stub.
+``roofsim_capture::attention`` / ``moe_router`` / ``moe_experts`` stubs.
 """
 
 from __future__ import annotations
@@ -273,6 +273,65 @@ class CaptureAttentionStubTest(unittest.TestCase):
         self.assertEqual(classify_attention(8, 2, 64, 64), "gqa")
         self.assertEqual(classify_attention(8, 1, 64, 64), "mqa")
         self.assertEqual(classify_attention(16, 1, 576, 512), "mla")
+
+
+@unittest.skipUnless(HAS_TORCH, "torch not installed (pip install roofsim[fx])")
+class CaptureMoeStubTest(unittest.TestCase):
+    """``roofsim_capture::moe_router`` / ``moe_experts`` (Issue #58)."""
+
+    def _moe(self):
+        from roofsim.frontends import capture_ops
+
+        class Moe(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate = nn.Linear(H, 8, bias=False)
+                self.bias = nn.Parameter(torch.zeros(8))
+                self.w13 = nn.Parameter(torch.zeros(8, 2 * 16, H))
+                self.w2 = nn.Parameter(torch.zeros(8, H, 16))
+
+            def forward(self, x):
+                weights, ids = capture_ops.moe_router(self.gate(x), top_k=2, correction_bias=self.bias)
+                return capture_ops.moe_experts(x, weights, ids, self.w13, self.w2)
+
+        return Moe()
+
+    def test_router_and_experts_nodes(self) -> None:
+        from roofsim.frontends.fx_capture import capture_fx
+
+        with torch.device("meta"):
+            model = self._moe()
+        res = capture_fx(model, (torch.zeros(6, H, device="meta"),), dynamic_shapes={"x": {0: "T"}},
+                         trace_mode="export", fold_layers=False)
+        self.assertEqual(res.report.unmapped_ops, {})
+        router = next(n for n in res.graph.nodes if n.op_type is OpType.MOE_ROUTER)
+        experts = next(n for n in res.graph.nodes if n.op_type is OpType.MOE_FUSED)
+        self.assertEqual((router.attributes["top_k"], router.attributes["n_routed_experts"]), (2, 8))
+        self.assertEqual((experts.attributes["top_k"], experts.attributes["n_experts"]), (2, 8))
+        self.assertEqual(experts.attributes["flops"], f"{2 * 2 * (32 * H + H * 16)}*(T)")
+        self.assertIn((router.node_id, experts.node_id), {(e.src, e.dst) for e in res.graph.edges})
+        # Every parameter is a weight of some node (correction bias on the router).
+        weights = sum(w.nbytes() for n in res.graph.nodes for w in n.weights)
+        self.assertEqual(weights, sum(p.numel() * p.element_size() for p in model.parameters()))
+        self.assertEqual(len(router.weights), 1)
+
+    def test_stubs_refuse_to_execute_and_validate(self) -> None:
+        from roofsim.frontends import capture_ops
+
+        with self.assertRaises(RuntimeError):
+            capture_ops.moe_router(torch.zeros(3, 8), top_k=2)
+        with self.assertRaises(RuntimeError):
+            capture_ops.moe_experts(torch.zeros(3, 4), torch.zeros(3, 2), torch.zeros(3, 2, dtype=torch.int32),
+                                    torch.zeros(8, 6, 4), torch.zeros(8, 4, 3))
+        with self.assertRaises(ValueError):
+            capture_ops.moe_router(torch.zeros(3, 8), top_k=0)
+        with self.assertRaises(ValueError):
+            capture_ops.moe_experts(torch.zeros(3, 4), None, None, torch.zeros(6, 4), torch.zeros(4, 3))
+
+    def test_register_moe_is_idempotent(self) -> None:
+        from roofsim.frontends import capture_ops
+
+        self.assertEqual(capture_ops.register_moe(), capture_ops.register_moe())
 
 
 if __name__ == "__main__":

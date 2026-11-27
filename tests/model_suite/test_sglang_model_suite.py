@@ -14,7 +14,9 @@ GPU), capture one prefill and one decode step with
   account for every parameter byte;
 * the graph lowers under every fusion preset and TP / EP / P-D deployment and
   ``simulate_step`` runs for prefill and decode on B300 and H200;
-* scaling check: reduced and full-size captures are structurally identical.
+* scaling check: reduced and full-size captures are structurally identical;
+* cross-framework consistency against the committed SGLang reference summary
+  (``cross_framework.py``; Issue #58).
 
 Captures run in subprocesses (``run_capture.py``; SGLang reads platform flags
 at import time) in parallel, once per test session.  The suite skips cleanly
@@ -41,6 +43,7 @@ for _p in (str(ROOT / "src"), str(ROOT / "tests"), str(HERE)):
         sys.path.insert(0, _p)
 
 import checks  # noqa: E402
+import cross_framework  # noqa: E402
 import manifest  # noqa: E402
 
 from roofsim.ir.simgraph import SimGraph  # noqa: E402
@@ -176,6 +179,26 @@ class ModelSuiteMixin:
                 reduced = SimGraph.from_dict(self.scaling["reduced"]["phases"][phase]["graph"])
                 full = SimGraph.from_dict(self.scaling["full"]["phases"][phase]["graph"])
                 self.assertEqual(checks.check_scaling(reduced, full, reduced_layers, full_layers), [])
+
+    def test_cross_framework_consistency(self) -> None:
+        """Same reduced config, same structure as the committed SGLang reference (Issue #58).
+
+        The SGLang suite asserts the reference is current; other frameworks must
+        match it (weight bytes read per step, primitive counts, folded repeats).
+        Registered-parameter byte differences are explained in docs/MODEL_SUITE.md.
+        """
+        reference = cross_framework.load_summaries(cross_framework.SGLANG_REFERENCE)
+        for fam in self.doc["families"]:
+            fid = fam["id"]
+            if fid not in reference:
+                continue
+            with self.subTest(family=fid):
+                mine = cross_framework.summarize(self.results[fid])
+                if self.FRAMEWORK == "sglang":
+                    self.assertEqual(mine, reference[fid], "regenerate sglang_reference_summary.json "
+                                     "(see tests/model_suite/cross_framework.py)")
+                else:
+                    self.assertEqual(cross_framework.compare(reference[fid], mine, ("sglang", self.FRAMEWORK)), [])
 
     @classmethod
     def tearDownClass(cls) -> None:
