@@ -39,12 +39,6 @@ CLUSTER_SCHEMA_PATH = ROOT / "schemas" / "cluster_hardware.schema.json"
 DEPLOYMENT_SCHEMA_PATH = ROOT / "schemas" / "deployment.schema.json"
 
 
-#: Fixtures whose KV-cache feature width is known not to match their attention
-#: attributes.  ``mini_dense_gqa`` caches the fused QKV width (3072) instead of
-#: ``2 * num_kv_heads * head_dim`` (1024) -- tracked by Issue #41.
-KV_WIDTH_KNOWN_GAPS = frozenset({"mini_dense_gqa"})
-
-
 class TestStructuralMatrixGraphs(unittest.TestCase):
     """Pure-stdlib structural invariants over the whole coverage matrix."""
 
@@ -211,8 +205,7 @@ class TestStructuralMatrixGraphs(unittest.TestCase):
                         feature = 2 * a["num_kv_heads"] * a["head_dim"]
                     else:
                         feature = a["kv_lora_rank"] + a["qk_rope_head_dim"]
-                    if name not in KV_WIDTH_KNOWN_GAPS:
-                        self.assertEqual(evaluate_dimension(cache.shape[2], ints), feature)
+                    self.assertEqual(evaluate_dimension(cache.shape[2], ints), feature)
                     one = node_kv_cache_bytes(node, {**ints, "B": 2, "S_ctx": 1024})
                     two = node_kv_cache_bytes(node, {**ints, "B": 2, "S_ctx": 2048})
                     self.assertGreater(one, 0.0)
