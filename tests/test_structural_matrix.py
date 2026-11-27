@@ -8,7 +8,7 @@ Exercises the four lightweight reference models under ``tests/fixtures/models``:
 * Mini Multimodal VLM       -- ``vision`` stage + Aligner + ``decoder`` stage
 
 Runs on the pure standard library. When PyTorch is importable (e.g. the
-``sglang-v41`` environment) the optional tiny ``nn.Module`` counterparts are
+local ``roofsim-dev`` test environment) the optional tiny ``nn.Module`` counterparts are
 forwarded on dummy tensors and FX-traced (observations are recorded).
 """
 

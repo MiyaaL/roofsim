@@ -46,6 +46,34 @@ python -m venv .venv
 pip install -e ".[fx,server,dev]"
 ```
 
+## Local test environment
+
+Run local tests in a **dedicated** conda env, not the maintainer's shared SGLang
+environment (agents must never modify that one). The reference env is called
+`roofsim-dev` (on the maintainer's host it lives at
+`/mnt/cpfs/zbl-cpfs-new/USERS/miyaa/work/envs/roofsim-dev`; that path is host-specific).
+To create an equivalent one:
+
+```bash
+conda create -p /path/to/envs/roofsim-dev python=3.12 -y
+PY=/path/to/envs/roofsim-dev/bin/python
+# RoofSim + extras (pypi.org is slow from some hosts; a mirror helps)
+$PY -m pip install -e ".[dev,server,yaml,schema]" openpyxl -i https://mirrors.aliyun.com/pypi/simple/
+# SGLang for the production model suite (pins torch 2.14.1+cu130, sglang-kernel 0.4.9, transformers 5.19)
+$PY -m pip install "sglang==0.5.22" -i https://mirrors.aliyun.com/pypi/simple/ \
+    --extra-index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cu130
+$PY -m pip check
+```
+
+- **Installed:** RoofSim (editable) with `dev,server,yaml,schema`, `openpyxl` (enables the
+  xlsx cell-value test), `sglang` + `torch` (enables the FX frontend tests and
+  `tests/model_suite`, see [docs/MODEL_SUITE.md](docs/MODEL_SUITE.md)).
+- **Not installed:** vLLM — the 9 vLLM model-suite tests skip.
+- Run: `$PY -m pytest` and `/path/to/envs/roofsim-dev/bin/ruff check src tests scripts`.
+- **Agents** get this env through `runtime.python_bin` in the gitignored
+  `configs/agents/agents.local.json` (template: `configs/agents/agents.local.example.json`);
+  the lint gate uses the `ruff` next to that interpreter.
+
 ## RoofSim Studio (web GUI)
 
 A dual-canvas React Studio in [`web/`](web/README.md) talks only to the headless API ([docs/API.md](docs/API.md)):

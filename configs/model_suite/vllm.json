@@ -1,7 +1,7 @@
 {
   "schema": "roofsim.model_suite/v1",
   "framework": "vllm",
-  "description": "vLLM production model families, same reduced HuggingFace configs as the SGLang manifest. The harness (tests/model_suite/vllm_harness.py) is import-gated: it runs only where `vllm` is importable. vLLM is NOT installed in the shared sglang-v41 environment, so these families have never been captured; see docs/MODEL_SUITE.md.",
+  "description": "vLLM production model families, same reduced HuggingFace configs as the SGLang manifest. The harness (tests/model_suite/vllm_harness.py) is import-gated: it runs only where `vllm` is importable. vLLM is NOT installed in the local roofsim-dev test environment, so these families have never been captured; see docs/MODEL_SUITE.md.",
   "tested_with": {},
   "verified": false,
   "capture": {
@@ -334,7 +334,7 @@
   "not_supported": [
     {
       "family": "all",
-      "reason": "vLLM is not installed locally; installing it into the shared sglang-v41 environment is out of scope (needs an isolated environment, Agent A decision)."
+      "reason": "vLLM is not installed in the local roofsim-dev test environment (see README 'Local test environment'); capturing these families needs an environment with vllm (Agent A decision)."
     }
   ]
 }
