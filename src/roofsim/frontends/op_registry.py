@@ -41,7 +41,9 @@ from typing import Any
 from roofsim.ir.simgraph import OpType
 
 MATCH_KINDS = ("exact", "glob", "regex")
-_RULE_KEYS = {"pattern", "match", "canonical_op", "framework", "default_attributes", "skip"}
+_RULE_KEYS = {
+    "pattern", "match", "canonical_op", "framework", "default_attributes", "skip", "prologue_op",
+}
 _GLOB_WILDCARDS = frozenset("*?[]")
 
 
@@ -64,6 +66,13 @@ class OpMappingRule:
     through to its consumers.  ``attribute_extractor`` receives a frontend
     specific context object (for FX capture an ``FxOpContext``) and returns
     extra ``SimNode.attributes``; ``default_attributes`` are applied first.
+
+    Patterns starting with ``module::`` name a module class
+    (``module::<python.module>.<Class>``); FX capture collapses every call of
+    a matching module into one node (see :mod:`roofsim.frontends.module_scopes`).
+    ``prologue_op`` (module rules only) splits such a call at its join point,
+    e.g. a fused ``residual add + RMSNorm`` layer becomes an ``elementwise``
+    prologue followed by the ``norm``.
     """
 
     target_pattern: str
@@ -73,6 +82,7 @@ class OpMappingRule:
     default_attributes: dict[str, Any] = field(default_factory=dict)
     match: str = "exact"
     skip: bool = False
+    prologue_op: OpType | None = None
     _compiled: re.Pattern[str] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -85,11 +95,18 @@ class OpMappingRule:
             raise ValueError("default_attributes must be a dict")
         if not isinstance(self.skip, bool):
             raise ValueError(f"skip must be a bool, got {self.skip!r}")
+        if self.prologue_op is not None:
+            self.prologue_op = _coerce_op_type(self.prologue_op)
         if self.match == "regex":
             try:
                 self._compiled = re.compile(self.target_pattern)
             except re.error as exc:
                 raise ValueError(f"Invalid regex pattern {self.target_pattern!r}: {exc}") from None
+
+    @property
+    def is_module_rule(self) -> bool:
+        """True for rules naming a module class (``module::...``)."""
+        return self.target_pattern.startswith("module::")
 
     @property
     def key(self) -> tuple[str, str]:
@@ -118,6 +135,8 @@ class OpMappingRule:
             out["default_attributes"] = dict(self.default_attributes)
         if self.skip:
             out["skip"] = True
+        if self.prologue_op is not None:
+            out["prologue_op"] = self.prologue_op.value
         return out
 
     @classmethod
@@ -142,6 +161,7 @@ class OpMappingRule:
             default_attributes=dict(attrs),
             match=str(data.get("match", "exact")),
             skip=skip,
+            prologue_op=data.get("prologue_op"),
         )
 
 
@@ -172,7 +192,7 @@ class CanonicalOpRegistry:
             self.register(rule)
 
     def load_builtin(self, name: str) -> CanonicalOpRegistry:
-        """Register one built-in rule set (``"aten"``, ``"vllm"`` or ``"sglang"``)."""
+        """Register one built-in rule set (``"aten"``, ``"vllm"``, ``"sglang"`` or ``"roofsim"``)."""
         from roofsim.frontends._builtin_rules import builtin_rule_set
 
         self.register_many(builtin_rule_set(name))
