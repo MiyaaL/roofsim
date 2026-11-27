@@ -55,6 +55,29 @@ def simulate_matrix(graph: SimGraph, phase: str, sim: Mapping[str, Any]) -> tupl
     return results, errors
 
 
+def tp_all_reduce_count(lowered: SimGraph) -> int:
+    """TP ``all_reduce`` executions per step: nodes + fused members, times their layer-group repeat."""
+    repeat = {g.group_id: g.repeat for g in lowered.layer_groups}
+    count = 0
+    for n in lowered.nodes:
+        attrs = [n.attributes] if n.op_type is OpType.COLLECTIVE else [
+            m.get("attributes") or {} for m in (n.attributes.get("members") or []) if m.get("op_type") == "collective"]
+        hits = sum(1 for a in attrs if (a.get("collective_kind"), a.get("parallelism")) == ("all_reduce", "tp"))
+        count += hits * repeat.get(n.layer_group_id, 1)
+    return count
+
+
+def expected_tp_all_reduces(expected: Mapping[str, Any], phase: str) -> int:
+    """Exactly two per transformer layer (attention + MLP/MoE block; Issue #43).
+
+    The vision tower runs in prefill only (``vision_prefix``).
+    """
+    layers = expected["num_layers"]
+    if phase == "prefill" and expected.get("vision_prefix"):
+        layers += expected.get("vision_layers", 0)
+    return 2 * layers
+
+
 def check_simulation_semantics(
     results: Mapping[tuple[str, ...], Any], phase: str, expected: Mapping[str, Any], sim: Mapping[str, Any]
 ) -> list[str]:
@@ -69,6 +92,10 @@ def check_simulation_semantics(
                   for m in members if m.get("op_type") == "collective"}
         if strategy == "TP" and ("all_reduce", "tp") not in kinds:
             errors.append(f"{where}: TP deployment inserted no TP all_reduce")
+        if strategy == "TP" and "num_layers" in expected:
+            got, want = tp_all_reduce_count(lowered), expected_tp_all_reduces(expected, phase)
+            if got != want:
+                errors.append(f"{where}: {got} TP all_reduces per step, expected {want} (2 per layer)")
         if strategy == "EP" and expected.get("moe") and ("all_to_all", "ep") not in kinds:
             errors.append(f"{where}: EP deployment inserted no all_to_all dispatch/combine")
         if strategy == "P-D" and phase == "prefill":
