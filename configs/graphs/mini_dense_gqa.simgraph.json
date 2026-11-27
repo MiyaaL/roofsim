@@ -9,6 +9,7 @@
     "B": "B",
     "H": 2048,
     "QKV_DIM": 3072,
+    "KV_DIM": 1024,
     "V": 32000,
     "num_q_heads": 16,
     "num_kv_heads": 4,
@@ -172,7 +173,7 @@
           "shape": [
             "B",
             "S_ctx",
-            "QKV_DIM"
+            "KV_DIM"
           ],
           "dtype": "bf16"
         }

@@ -243,7 +243,7 @@ class TestStepResult(unittest.TestCase):
         g = fixture_graphs()["mini_dense_gqa"]
         dep = single_role_deployment()
         r = simulate_step(g, self.topo, dep, "worker", "decode", BINDINGS)
-        kv = 4 * 512 * 3072 * 2 * 2  # [B, S_ctx, QKV_DIM] bf16 x 2 layers
+        kv = 4 * 512 * 1024 * 2 * 2  # [B, S_ctx, KV_DIM] bf16 x 2 layers (#41)
         self.assertTrue(_close(r.hbm_breakdown_gb["kv_cache"], kv / 1e9))
         dep["kv_cache"] = {"bytes_per_token_override": 1000.0}
         r = simulate_step(g, self.topo, dep, "worker", "decode", BINDINGS)
