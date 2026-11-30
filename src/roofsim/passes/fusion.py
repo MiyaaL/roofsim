@@ -2,8 +2,17 @@
 
 Fusion rules are **data-driven structural patterns** (op types + attribute
 predicates + adjacency); no model names, node names or dimensions are consulted.
-Rules are bundled into named :class:`FusionPreset` objects held in a registry that
-users may extend with :func:`register_fusion_preset`.
+Rules are registered by **neutral structural names** (``qkv_sibling``,
+``gemm_epilogue``, ``moe_comm_compute_block``, plus the fully explicit
+``chain`` / ``siblings`` / ``star``) via :func:`register_fusion_rule`; their
+parameters (op types, absorbed collectives, ``fusion_kind``,
+``comm_sm_fraction``, group-id tag ``name``) are data.  Named
+:class:`FusionPreset` objects (*fusion recipes*) list rule instances; they are
+versioned JSON files under ``configs/fusion_recipes/`` loaded by
+:func:`load_fusion_recipes` (the bundled directory is found from a source
+checkout or an installed wheel), and users may add their own with
+:func:`load_fusion_recipes` / :func:`register_fusion_preset`.  Only the
+identity preset ``none`` is built in.
 
 Fused node contract (consumed by the cost model)::
 
@@ -26,6 +35,9 @@ from __future__ import annotations
 
 import copy
 import json
+import site
+import sys
+import sysconfig
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -116,12 +128,38 @@ class FusionRule:
     # fields; no class-level defaults here (they would leak into dataclass fields).
     name: str
     fusion_kind: str
+    #: Fraction of SMs a ``comm_compute`` group's communication occupies (optional).
+    comm_sm_fraction: float | None
 
     def candidates(self, graph: SimGraph) -> Iterable[list[str]]:  # pragma: no cover - abstract
         raise NotImplementedError
 
     def to_dict(self) -> dict[str, Any]:  # pragma: no cover - abstract
         raise NotImplementedError
+
+
+def _with_sm_fraction(rule: FusionRule, out: dict[str, Any]) -> dict[str, Any]:
+    if rule.comm_sm_fraction is not None:
+        out["comm_sm_fraction"] = rule.comm_sm_fraction
+    return out
+
+
+def _check_comm_sm_fraction(value: Any, where: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"comm_sm_fraction for {where} must be a number")
+    if not 0.0 <= float(value) <= MAX_COMM_SM_FRACTION:
+        raise ValueError(f"comm_sm_fraction for {where} must be in [0, {MAX_COMM_SM_FRACTION}]")
+
+
+def _check_rule(rule: FusionRule) -> None:
+    if not isinstance(rule, FusionRule):
+        raise TypeError(f"Expected FusionRule, got {type(rule).__name__}")
+    if not rule.name:
+        raise ValueError("Fusion rule name must be non-empty")
+    _check_fusion_kind(rule.fusion_kind, f"rule {rule.name!r}")
+    _check_comm_sm_fraction(rule.comm_sm_fraction, f"rule {rule.name!r}")
 
 
 @dataclass(frozen=True)
@@ -138,6 +176,7 @@ class ChainRule(FusionRule):
     anchor: NodePattern
     absorb: NodePattern
     fusion_kind: str = "compute_hbm"
+    comm_sm_fraction: float | None = None
 
     def candidates(self, graph: SimGraph) -> Iterable[list[str]]:
         succ = successors(graph)
@@ -164,13 +203,13 @@ class ChainRule(FusionRule):
                 yield members
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        return _with_sm_fraction(self, {
             "kind": "chain",
             "name": self.name,
             "anchor": self.anchor.to_dict(),
             "absorb": self.absorb.to_dict(),
             "fusion_kind": self.fusion_kind,
-        }
+        })
 
 
 @dataclass(frozen=True)
@@ -186,6 +225,7 @@ class SiblingRule(FusionRule):
     consumer: NodePattern
     min_members: int = 2
     fusion_kind: str = "compute_hbm"
+    comm_sm_fraction: float | None = None
 
     def candidates(self, graph: SimGraph) -> Iterable[list[str]]:
         succ = successors(graph)
@@ -207,14 +247,14 @@ class SiblingRule(FusionRule):
                     yield members
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        return _with_sm_fraction(self, {
             "kind": "siblings",
             "name": self.name,
             "member": self.member.to_dict(),
             "consumer": self.consumer.to_dict(),
             "min_members": self.min_members,
             "fusion_kind": self.fusion_kind,
-        }
+        })
 
 
 @dataclass(frozen=True)
@@ -225,6 +265,7 @@ class StarRule(FusionRule):
     anchor: NodePattern
     neighbors: tuple[NeighborPattern, ...] = field(default_factory=tuple)
     fusion_kind: str = "comm_compute"
+    comm_sm_fraction: float | None = None
 
     def candidates(self, graph: SimGraph) -> Iterable[list[str]]:
         succ = successors(graph)
@@ -260,7 +301,7 @@ class StarRule(FusionRule):
                 yield members
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        return _with_sm_fraction(self, {
             "kind": "star",
             "name": self.name,
             "anchor": self.anchor.to_dict(),
@@ -274,7 +315,7 @@ class StarRule(FusionRule):
                 for n in self.neighbors
             ],
             "fusion_kind": self.fusion_kind,
-        }
+        })
 
 
 def rule_from_dict(data: Mapping[str, Any]) -> FusionRule:
@@ -282,12 +323,15 @@ def rule_from_dict(data: Mapping[str, Any]) -> FusionRule:
     kind = data.get("kind")
     fusion_kind = str(data.get("fusion_kind", "compute_hbm"))
     _check_fusion_kind(fusion_kind, f"rule {data.get('name')!r}")
+    sm = data.get("comm_sm_fraction")
+    _check_comm_sm_fraction(sm, f"rule {data.get('name')!r}")
     if kind == "chain":
         return ChainRule(
             name=str(data["name"]),
             anchor=NodePattern.from_dict(data["anchor"]),
             absorb=NodePattern.from_dict(data["absorb"]),
             fusion_kind=fusion_kind,
+            comm_sm_fraction=sm,
         )
     if kind == "siblings":
         return SiblingRule(
@@ -296,6 +340,7 @@ def rule_from_dict(data: Mapping[str, Any]) -> FusionRule:
             consumer=NodePattern.from_dict(data["consumer"]),
             min_members=int(data.get("min_members", 2)),
             fusion_kind=fusion_kind,
+            comm_sm_fraction=sm,
         )
     if kind == "star":
         return StarRule(
@@ -311,15 +356,200 @@ def rule_from_dict(data: Mapping[str, Any]) -> FusionRule:
                 for n in data.get("neighbors", [])
             ),
             fusion_kind=fusion_kind,
+            comm_sm_fraction=sm,
         )
     raise ValueError(f"Unknown fusion rule kind {kind!r}; expected chain | siblings | star")
 
 
+_GEMM_LIKE = NodePattern.of(OpType.GEMM, OpType.GROUPED_GEMM)
+_EPILOGUE = NodePattern.of(OpType.NORM, OpType.ACTIVATION, OpType.ELEMENTWISE)
+
+#: Generic rule (a): gemm epilogue fusion of norm / activation / elementwise chains.
+EPILOGUE_RULE = ChainRule(name="epilogue", anchor=_GEMM_LIKE, absorb=_EPILOGUE)
+#: Generic rule (b): QKV sibling-projection fusion.
+QKV_RULE = SiblingRule(
+    name="qkv",
+    member=NodePattern.of(OpType.GEMM),
+    consumer=NodePattern.of(OpType.ATTENTION),
+)
+
+
 # --------------------------------------------------------------------------- #
-# Presets & registry                                                          #
+# Rule registry: neutral, structural rule names -> parameterised factories    #
 # --------------------------------------------------------------------------- #
+#: A rule factory builds one :class:`FusionRule` from a recipe's ``params``.
+RuleFactory = Callable[[Mapping[str, Any]], FusionRule]
+
+_RULES: dict[str, RuleFactory] = {}
+
+
+def register_fusion_rule(name: str, factory: RuleFactory, *, overwrite: bool = False) -> None:
+    """Register a structural rule ``factory`` under a neutral pattern ``name``."""
+    if not name:
+        raise ValueError("Fusion rule name must be non-empty")
+    if not callable(factory):
+        raise TypeError(f"Fusion rule factory for {name!r} must be callable")
+    if name in _RULES and not overwrite:
+        raise ValueError(f"Fusion rule {name!r} is already registered")
+    _RULES[name] = factory
+
+
+def unregister_fusion_rule(name: str) -> None:
+    _RULES.pop(name, None)
+
+
+def list_fusion_rules() -> list[str]:
+    return sorted(_RULES)
+
+
+def build_fusion_rule(name: str, params: Mapping[str, Any] | None = None) -> FusionRule:
+    """Instantiate the registered rule ``name`` with recipe ``params``."""
+    try:
+        factory = _RULES[name]
+    except KeyError:
+        raise ValueError(
+            f"Unknown fusion rule {name!r}; known rules: {', '.join(list_fusion_rules())}"
+        ) from None
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping):
+        raise ValueError(f"params of fusion rule {name!r} must be an object")
+    try:
+        rule = factory(params)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid params for fusion rule {name!r}: {exc}") from exc
+    _check_rule(rule)
+    return rule
+
+
+def _params(name: str, params: Mapping[str, Any], allowed: Iterable[str]) -> dict[str, Any]:
+    unknown = set(params) - set(allowed)
+    if unknown:
+        raise ValueError(f"Unknown params for fusion rule {name!r}: {sorted(unknown)}")
+    return dict(params)
+
+
+def _op_types(value: Any, where: str) -> NodePattern:
+    if isinstance(value, str) or not isinstance(value, (list, tuple)) or not value:
+        raise ValueError(f"{where} must be a non-empty list of op types")
+    return NodePattern.of(*value)
+
+
+def _common(p: Mapping[str, Any], default_name: str, default_kind: str) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "name": str(p.get("name", default_name)),
+        "fusion_kind": str(p.get("fusion_kind", default_kind)),
+    }
+    if p.get("comm_sm_fraction") is not None:
+        out["comm_sm_fraction"] = p["comm_sm_fraction"]
+    return out
+
+
+_COMMON_PARAMS = ("name", "fusion_kind", "comm_sm_fraction")
+
+
+def _gemm_epilogue(params: Mapping[str, Any]) -> FusionRule:
+    """Fold a single-consumer norm / activation / elementwise chain into its gemm."""
+    p = _params("gemm_epilogue", params, (*_COMMON_PARAMS, "anchor_op_types", "absorb_op_types"))
+    return ChainRule(
+        anchor=_op_types(p.get("anchor_op_types", sorted(_GEMM_LIKE.op_types)), "anchor_op_types"),
+        absorb=_op_types(p.get("absorb_op_types", sorted(_EPILOGUE.op_types)), "absorb_op_types"),
+        **_common(p, "epilogue", "compute_hbm"),
+    )
+
+
+def _qkv_sibling(params: Mapping[str, Any]) -> FusionRule:
+    """Fuse sibling projections of one input that all feed one attention node."""
+    p = _params(
+        "qkv_sibling",
+        params,
+        (*_COMMON_PARAMS, "member_op_types", "consumer_op_types", "min_members"),
+    )
+    return SiblingRule(
+        member=_op_types(p.get("member_op_types", [OpType.GEMM.value]), "member_op_types"),
+        consumer=_op_types(
+            p.get("consumer_op_types", [OpType.ATTENTION.value]), "consumer_op_types"
+        ),
+        min_members=int(p.get("min_members", 2)),
+        **_common(p, "qkv", "compute_hbm"),
+    )
+
+
+def _moe_comm_compute_block(params: Mapping[str, Any]) -> FusionRule:
+    """Router + dispatch collective + expert compute + combine collective as one block.
+
+    ``absorb_dispatch`` / ``absorb_combine`` name the ``collective_kind`` absorbed
+    before / after the expert compute (``null`` keeps that collective separate).
+    """
+    p = _params(
+        "moe_comm_compute_block",
+        params,
+        (
+            *_COMMON_PARAMS,
+            "anchor_op_types",
+            "router_op_types",
+            "absorb_dispatch",
+            "absorb_combine",
+        ),
+    )
+    anchor_default = [OpType.GROUPED_GEMM.value, OpType.MOE_FUSED.value]
+    router_default = [OpType.MOE_ROUTER.value]
+    neighbors = [
+        NeighborPattern(
+            "pred", _op_types(p.get("router_op_types", router_default), "router_op_types")
+        )
+    ]
+    for direction, key in (("pred", "absorb_dispatch"), ("succ", "absorb_combine")):
+        kind = p.get(key, "all_to_all")
+        if kind is None:
+            continue
+        if not isinstance(kind, str) or not kind:
+            raise ValueError(f"{key} must be a collective_kind string or null")
+        pattern = NodePattern.of(OpType.COLLECTIVE, collective_kind=kind)
+        neighbors.append(NeighborPattern(direction, pattern, required=False, exclusive=True))
+    return StarRule(
+        anchor=_op_types(p.get("anchor_op_types", anchor_default), "anchor_op_types"),
+        neighbors=tuple(neighbors),
+        **_common(p, "moe_comm_compute", "comm_compute"),
+    )
+
+
+def _explicit(kind: str) -> RuleFactory:
+    def factory(params: Mapping[str, Any]) -> FusionRule:
+        return rule_from_dict({**params, "kind": kind})
+
+    factory.__doc__ = f"Fully explicit ``{kind}`` rule (same fields as its ``to_dict`` form)."
+    return factory
+
+
+register_fusion_rule("gemm_epilogue", _gemm_epilogue)
+register_fusion_rule("qkv_sibling", _qkv_sibling)
+register_fusion_rule("moe_comm_compute_block", _moe_comm_compute_block)
+for _kind in ("chain", "siblings", "star"):
+    register_fusion_rule(_kind, _explicit(_kind))
+
+#: Rule (c): router + dispatch + expert compute + combine comm/compute block.
+MOE_COMM_COMPUTE_RULE = build_fusion_rule("moe_comm_compute_block")
+
+
+# --------------------------------------------------------------------------- #
+# Presets (= fusion recipes) & registry                                       #
+# --------------------------------------------------------------------------- #
+def _rule_entry(entry: Any, where: str) -> FusionRule:
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"{where}: each rule must be an object")
+    if "rule" in entry:
+        extra = set(entry) - {"rule", "params"}
+        if extra:
+            raise ValueError(f"{where}: unexpected keys {sorted(extra)}")
+        return build_fusion_rule(str(entry["rule"]), entry.get("params"))
+    return rule_from_dict(entry)
+
+
 @dataclass(frozen=True)
 class FusionPreset:
+    """A named list of rule instances (a *fusion recipe* when loaded from JSON)."""
+
     name: str
     rules: tuple[FusionRule, ...] = ()
     description: str = ""
@@ -333,38 +563,19 @@ class FusionPreset:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FusionPreset:
+        """Accept recipe entries (``{"rule", "params"}``) and explicit rule dicts."""
+        if not isinstance(data, Mapping) or not data.get("name"):
+            raise ValueError("A fusion recipe must be an object with a non-empty 'name'")
+        rules = data.get("rules", [])
+        if not isinstance(rules, list):
+            raise ValueError(f"fusion recipe {data['name']!r}: 'rules' must be a list")
+        where = f"fusion recipe {data['name']!r}"
         return cls(
             name=str(data["name"]),
-            rules=tuple(rule_from_dict(r) for r in data.get("rules", [])),
+            rules=tuple(_rule_entry(r, f"{where} rule #{i}") for i, r in enumerate(rules)),
             description=str(data.get("description", "")),
         )
 
-
-_GEMM_LIKE = NodePattern.of(OpType.GEMM, OpType.GROUPED_GEMM)
-_EPILOGUE = NodePattern.of(OpType.NORM, OpType.ACTIVATION, OpType.ELEMENTWISE)
-_ALL_TO_ALL = NodePattern.of(OpType.COLLECTIVE, collective_kind="all_to_all")
-
-#: Generic rule (a): gemm epilogue fusion of norm / activation / elementwise chains.
-EPILOGUE_RULE = ChainRule(name="epilogue", anchor=_GEMM_LIKE, absorb=_EPILOGUE)
-#: Generic rule (b): QKV sibling-projection fusion.
-QKV_RULE = SiblingRule(
-    name="qkv",
-    member=NodePattern.of(OpType.GEMM),
-    consumer=NodePattern.of(OpType.ATTENTION),
-)
-#: MegaMoE: router + dispatch + expert compute + combine as one comm/compute kernel.
-MEGAMOE_RULE = StarRule(
-    name="megamoe",
-    anchor=NodePattern.of(OpType.GROUPED_GEMM, OpType.MOE_FUSED),
-    neighbors=(
-        NeighborPattern("pred", NodePattern.of(OpType.MOE_ROUTER), required=True),
-        NeighborPattern("pred", _ALL_TO_ALL, required=False, exclusive=True),
-        NeighborPattern("succ", _ALL_TO_ALL, required=False, exclusive=True),
-    ),
-    fusion_kind="comm_compute",
-)
-
-_GENERIC_RULES: tuple[FusionRule, ...] = (QKV_RULE, EPILOGUE_RULE)
 
 _PRESETS: dict[str, FusionPreset] = {}
 
@@ -378,7 +589,7 @@ def register_fusion_preset(preset: FusionPreset, *, overwrite: bool = False) -> 
     if preset.name in _PRESETS and not overwrite:
         raise ValueError(f"Fusion preset {preset.name!r} is already registered")
     for rule in preset.rules:
-        _check_fusion_kind(rule.fusion_kind, f"rule {rule.name!r}")
+        _check_rule(rule)
     _PRESETS[preset.name] = preset
     return preset
 
@@ -400,24 +611,82 @@ def get_fusion_preset(name: str) -> FusionPreset:
         ) from None
 
 
+#: Directory name of the bundled recipes, under ``configs/`` in a source checkout
+#: and under ``<prefix>/share/roofsim/configs/`` in an installed wheel.
+FUSION_RECIPES_DIRNAME = "fusion_recipes"
+
+
+def load_fusion_recipe(path: str | Path) -> FusionPreset:
+    """Parse one fusion recipe JSON file (not registered)."""
+    path = Path(path)
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc}") from exc
+    try:
+        return FusionPreset.from_dict(data)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def load_fusion_recipes(
+    path: str | Path, *, register: bool = True, overwrite: bool = False
+) -> list[FusionPreset]:
+    """Load a recipe file, or every ``*.json`` in a directory (sorted by file name).
+
+    With ``register`` (default) each recipe is added to the preset registry
+    (``ValueError`` on a name clash unless ``overwrite``).  All files are parsed
+    before any is registered, so a bad file leaves the registry untouched.
+    """
+    path = Path(path)
+    if path.is_dir():
+        files = sorted(p for p in path.glob("*.json") if p.is_file())
+    elif path.is_file():
+        files = [path]
+    else:
+        raise FileNotFoundError(f"Fusion recipe path not found: {path}")
+    recipes = [load_fusion_recipe(p) for p in files]
+    names = [r.name for r in recipes]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ValueError(f"{path}: duplicate fusion recipe names {dupes}")
+    if register:
+        if not overwrite:
+            clash = sorted(n for n in names if n in _PRESETS)
+            if clash:
+                raise ValueError(f"Fusion presets already registered: {clash}")
+        for recipe in recipes:
+            register_fusion_preset(recipe, overwrite=overwrite)
+    return recipes
+
+
+def bundled_fusion_recipes_dir(
+    *, source_root: str | Path | None = None, prefixes: Iterable[str | Path] | None = None
+) -> Path | None:
+    """Bundled recipe directory: source checkout first, then an installed wheel.
+
+    ``source_root`` defaults to the repository root of this source tree;
+    ``prefixes`` default to the interpreter's data / install prefixes, under which
+    a wheel installs ``share/roofsim/configs/fusion_recipes``.
+    """
+    root = Path(source_root) if source_root is not None else Path(__file__).resolve().parents[3]
+    candidates = [root / "configs" / FUSION_RECIPES_DIRNAME]
+    if prefixes is None:
+        prefixes = (sysconfig.get_path("data"), sys.prefix, sys.base_prefix, site.USER_BASE)
+    share = Path("share") / "roofsim" / "configs" / FUSION_RECIPES_DIRNAME
+    for prefix in dict.fromkeys(str(p) for p in prefixes if p):
+        candidates.append(Path(prefix) / share)
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 register_fusion_preset(FusionPreset("none", (), "Identity: no fusion."))
-register_fusion_preset(
-    FusionPreset("vllm_default", _GENERIC_RULES, "Generic QKV + gemm epilogue fusion.")
-)
-register_fusion_preset(
-    FusionPreset(
-        "deepep_unfused",
-        _GENERIC_RULES,
-        "Generic rules; MoE dispatch/combine collectives remain separate nodes.",
-    )
-)
-register_fusion_preset(
-    FusionPreset(
-        "sglang_megamoe",
-        (MEGAMOE_RULE, *_GENERIC_RULES),
-        "Generic rules plus router/dispatch/expert/combine comm-compute supernode.",
-    )
-)
+_BUNDLED_DIR = bundled_fusion_recipes_dir()
+if _BUNDLED_DIR is not None:
+    load_fusion_recipes(_BUNDLED_DIR)
 
 
 # --------------------------------------------------------------------------- #
@@ -504,13 +773,7 @@ def _fuse_in_place(
     source: str,
 ) -> None:
     _check_fusion_kind(fusion_kind, f"fusion group {group_id!r}")
-    if comm_sm_fraction is not None:
-        if isinstance(comm_sm_fraction, bool) or not isinstance(comm_sm_fraction, (int, float)):
-            raise ValueError(f"comm_sm_fraction for {group_id!r} must be a number")
-        if not 0.0 <= float(comm_sm_fraction) <= MAX_COMM_SM_FRACTION:
-            raise ValueError(
-                f"comm_sm_fraction for {group_id!r} must be in [0, {MAX_COMM_SM_FRACTION}]"
-            )
+    _check_comm_sm_fraction(comm_sm_fraction, repr(group_id))
     check_fusible(graph, member_ids, group_id)
 
     member_set = set(member_ids)
@@ -813,7 +1076,12 @@ def apply_preset(
                     blocked.add(key)
                     continue  # presets are best-effort; invalid matches are skipped
                 _fuse_in_place(
-                    out, group_id, members, rule.fusion_kind, None, f"preset_rule:{rule.name}"
+                    out,
+                    group_id,
+                    members,
+                    rule.fusion_kind,
+                    rule.comm_sm_fraction,
+                    f"preset_rule:{rule.name}",
                 )
                 changed = True
     return out
@@ -1015,7 +1283,8 @@ class FusionPass(GraphPass):
 __all__ = [
     "EPILOGUE_RULE",
     "FUSION_KINDS",
-    "MEGAMOE_RULE",
+    "FUSION_RECIPES_DIRNAME",
+    "MOE_COMM_COMPUTE_RULE",
     "QKV_RULE",
     "ChainRule",
     "FusionPass",
@@ -1027,17 +1296,24 @@ __all__ = [
     "StarRule",
     "apply_fusion_groups",
     "apply_preset",
+    "build_fusion_rule",
+    "bundled_fusion_recipes_dir",
     "check_fusible",
     "count_members",
     "fuse_group",
     "get_fusion_preset",
     "list_fusion_presets",
+    "list_fusion_rules",
+    "load_fusion_recipe",
+    "load_fusion_recipes",
     "load_graph_patch",
     "register_fusion_preset",
+    "register_fusion_rule",
     "rule_from_dict",
     "preset_group_ids",
     "unfuse_all",
     "unfuse_group",
     "unregister_fusion_preset",
+    "unregister_fusion_rule",
     "validate_graph_patch",
 ]

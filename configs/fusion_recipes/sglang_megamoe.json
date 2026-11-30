@@ -1,0 +1,18 @@
+{
+  "schema_version": "0.1",
+  "name": "sglang_megamoe",
+  "description": "Generic rules plus router/dispatch/expert/combine comm-compute supernode.",
+  "rules": [
+    {
+      "rule": "moe_comm_compute_block",
+      "params": {
+        "name": "megamoe",
+        "fusion_kind": "comm_compute",
+        "absorb_dispatch": "all_to_all",
+        "absorb_combine": "all_to_all"
+      }
+    },
+    {"rule": "qkv_sibling", "params": {"name": "qkv"}},
+    {"rule": "gemm_epilogue", "params": {"name": "epilogue"}}
+  ]
+}
