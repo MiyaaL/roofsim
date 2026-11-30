@@ -441,20 +441,27 @@ def stitch_capture(
     output_dir: str | Path,
     *,
     model_name: str = "",
+    framework: str | None = None,
+    source_frontend: str | None = None,
     fold: bool = True,
     fold_min_block_size: int = 4,
     extra_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Stitch one capture dir into ``model.simgraph.json``; returns (and writes) the stitch report.
 
-    Torch-free.  Calls of fragments whose conversion failed are dropped (they
-    are reported); see :mod:`roofsim.frontends.fragment_stitch` for the method.
+    Torch-free.  ``framework`` / ``source_frontend`` default to the values the
+    hook recorded in ``manifest.json``; there is no framework fallback, so a
+    capture without a manifest needs ``framework=``.  Calls of fragments whose
+    conversion failed are dropped (they are reported); see :mod:`roofsim.frontends.fragment_stitch` for the method.
     """
     root = Path(output_dir)
     specs, calls = load_fragments(root)
     manifest = load_manifest(root) if (root / MANIFEST_NAME).exists() else {}
-    framework = str(manifest.get("framework", "sglang"))
-    source = str(manifest.get("source_frontend", _SOURCE_FRONTENDS.get(framework, "sglang_runtime_hook")))
+    framework = framework or manifest.get("framework")
+    if not framework:
+        raise ValueError(f"{root}: no framework recorded in the manifest; pass framework= explicitly")
+    framework = str(framework)
+    source = str(source_frontend or manifest.get("source_frontend") or f"{framework}_runtime_hook")
     failed = sorted(e.get("file") or str(e.get("index")) for e in manifest.get("subgraphs", ())
                     if e.get("status") != "ok")
     known = [c for c in calls if c.fragment_id in specs]

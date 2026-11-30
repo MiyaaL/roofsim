@@ -675,7 +675,7 @@ def stitch_forward(
     *,
     graph_id: str = "stitched",
     model_name: str = "",
-    source_frontend: str = "sglang_runtime_hook",
+    source_frontend: str,
 ) -> StitchedForward:
     """Stitch the fragment calls of one forward into one flat SimGraph (see module docstring)."""
     missing = sorted({c.fragment_id for c in calls} - set(specs))
@@ -826,7 +826,7 @@ def build_model_graph(
     *,
     graph_id: str = "online_model",
     model_name: str = "",
-    source_frontend: str = "sglang_runtime_hook",
+    source_frontend: str,
     fold: bool = True,
     fold_min_block_size: int = 4,
 ) -> ModelGraphResult:

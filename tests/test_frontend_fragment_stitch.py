@@ -44,6 +44,7 @@ from roofsim.ir.simgraph import OpType, SimGraph, SimNode, TensorMeta  # noqa: E
 
 H, QH, KVH, D, FFN, V = 64, 4, 2, 16, 128, 256
 POOL = 32  # KV pool slots
+SRC = "test_runtime_hook"  # source_frontend: the stitcher has no framework default
 
 
 def _t(name: str, shape: list, dtype: str = "bf16") -> TensorMeta:
@@ -198,7 +199,7 @@ class StitchForwardTest(unittest.TestCase):
         self.specs = make_specs(4)
         self.run = Run(layers=3)
         self.calls = self.run.forward(4)
-        self.st = stitch_forward(self.specs, self.calls)
+        self.st = stitch_forward(self.specs, self.calls, source_frontend=SRC)
 
     def test_attention_recovered_at_every_graph_break(self) -> None:
         g = self.st.graph
@@ -262,7 +263,7 @@ class StitchForwardTest(unittest.TestCase):
 
     def test_unknown_fragment_raises(self) -> None:
         with self.assertRaises(KeyError):
-            stitch_forward(self.specs, [FragmentCall("nope", (), ())])
+            stitch_forward(self.specs, [FragmentCall("nope", (), ())], source_frontend=SRC)
 
 
 class BoundaryEdgeCasesTest(unittest.TestCase):
@@ -277,7 +278,7 @@ class BoundaryEdgeCasesTest(unittest.TestCase):
         stale = calls[0].outputs[0]
         reused = TensorRef(stale.key, (4, QH, D), stale.dtype, stale.bytes_per_elem)
         calls[idx] = FragmentCall("resume", (reused,), calls[idx].outputs)
-        st = stitch_forward(specs, calls)
+        st = stitch_forward(specs, calls, source_frontend=SRC)
         self.assertEqual(Counter(b.kind for b in st.boundaries), {"attention": 3})
 
     def test_unrecognised_untraced_code_is_reported(self) -> None:
@@ -287,7 +288,7 @@ class BoundaryEdgeCasesTest(unittest.TestCase):
             outputs=[OutputSpec(passthrough=(0,))], node_inputs={}, frame_id=6)
         run = Run(layers=2)
         calls = run.forward(4, opaque_layer=1)
-        st = stitch_forward(specs, calls)
+        st = stitch_forward(specs, calls, source_frontend=SRC)
         kinds = Counter(b.kind for b in st.boundaries)
         self.assertEqual(kinds, {"attention": 1, "opaque": 1})
         opaque = next(n for n in st.graph.nodes if n.attributes.get("unrecovered"))
@@ -304,7 +305,7 @@ class BoundaryEdgeCasesTest(unittest.TestCase):
         x = TensorRef("x", (4, 8), "bf16", alias="mem0")
         out = TensorRef("o", (4, 8), "bf16", alias="mem1")
         view = TensorRef("o_view", (2, 16), "bf16", alias="mem1")
-        st = stitch_forward(specs, [FragmentCall("a", (x,), (out,)), FragmentCall("b", (view,), (None,))])
+        st = stitch_forward(specs, [FragmentCall("a", (x,), (out,)), FragmentCall("b", (view,), (None,))], source_frontend=SRC)
         self.assertEqual([(e.src, e.dst) for e in st.graph.edges], [("c0.n", "c1.m")])
 
     def test_mla_like_boundary(self) -> None:
@@ -321,7 +322,8 @@ class BoundaryEdgeCasesTest(unittest.TestCase):
         }
         specs["pre"].placeholders.append(_act("cache", local=False))
         x = TensorRef("x", (4, 8), "bf16")
-        st = stitch_forward(specs, [FragmentCall("pre", (x, cache), (q, cache)), FragmentCall("post", (out,), (None,))])
+        calls = [FragmentCall("pre", (x, cache), (q, cache)), FragmentCall("post", (out,), (None,))]
+        st = stitch_forward(specs, calls, source_frontend=SRC)
         attn = next(n for n in st.graph.nodes if n.op_type is OpType.ATTENTION)
         self.assertEqual(attn.attributes["attention_kind"], "mla")
         self.assertEqual(attn.attributes["kv_lora_rank"], 64)
@@ -333,7 +335,7 @@ class ModelGraphTest(unittest.TestCase):
         specs = _all_specs(sizes)
         run = Run(layers=layers)
         forwards = [run.forward(T, f"_{T}") for T in sizes for _ in range(2)]  # repeated forwards dedupe
-        return build_model_graph(specs, forwards, model_name="synthetic"), specs, run
+        return build_model_graph(specs, forwards, model_name="synthetic", source_frontend=SRC), specs, run
 
     def test_folds_layers_and_symbolizes_shapes(self) -> None:
         result, _specs, _run = self.build()
@@ -373,7 +375,7 @@ class ModelGraphTest(unittest.TestCase):
         self.assertEqual(attn.inputs[0].shape, [4, QH * D])
 
     def test_no_forward(self) -> None:
-        result = build_model_graph({}, [])
+        result = build_model_graph({}, [], source_frontend=SRC)
         self.assertIsNone(result.graph)
         self.assertIn("no stitchable forward recorded", result.report["errors"])
 
@@ -435,41 +437,74 @@ class HelpersTest(unittest.TestCase):
 class StitchCaptureDirTest(unittest.TestCase):
     """``runtime_hook.stitch_capture`` on a capture directory written without torch."""
 
-    def test_stitch_capture_writes_model_graph(self) -> None:
-        from roofsim.frontends.runtime_hook import (
-            CALLS_NAME,
-            MANIFEST_NAME,
-            MODEL_GRAPH_NAME,
-            STITCH_REPORT_NAME,
-            stitch_capture,
-        )
+    @staticmethod
+    def _write_capture(root: Path, manifest: dict | None) -> None:
+        from roofsim.frontends.runtime_hook import CALLS_NAME, MANIFEST_NAME
 
         specs = _all_specs()
         run = Run(layers=4)
         for T in (1, 2, 4):
             run.forward(T, f"_{T}")
+        for fid, spec in specs.items():
+            spec.graph.save(root / f"{fid}.simgraph.json")
+            (root / f"{fid}.fragment.json").write_text(json.dumps(spec.to_dict()), encoding="utf-8")
+        if manifest is not None:
+            (root / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+        with open(root / CALLS_NAME, "w", encoding="utf-8") as f:
+            for c in [*run.calls, FragmentCall("unknown_fragment", (), ())]:
+                f.write(json.dumps(c.to_dict()) + "\n")
+
+    def test_stitch_capture_writes_model_graph(self) -> None:
+        from roofsim.frontends.runtime_hook import (
+            MODEL_GRAPH_NAME,
+            STITCH_REPORT_NAME,
+            stitch_capture,
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for fid, spec in specs.items():
-                spec.graph.save(root / f"{fid}.simgraph.json")
-                (root / f"{fid}.fragment.json").write_text(json.dumps(spec.to_dict()), encoding="utf-8")
-            (root / MANIFEST_NAME).write_text(json.dumps({
-                "framework": "sglang", "source_frontend": "sglang_runtime_hook",
+            self._write_capture(root, {
+                "framework": "fwx", "source_frontend": "fwx_runtime_hook",
                 "subgraphs": [{"index": 0, "status": "error", "file": None}],
-            }), encoding="utf-8")
-            with open(root / CALLS_NAME, "w", encoding="utf-8") as f:
-                for c in [*run.calls, FragmentCall("unknown_fragment", (), ())]:
-                    f.write(json.dumps(c.to_dict()) + "\n")
+            })
             report = stitch_capture(root, model_name="synthetic")
             self.assertEqual(report["errors"], [])
+            self.assertEqual(report["framework"], "fwx")
             self.assertEqual(report["num_calls_dropped"], 1)
             self.assertEqual(report["num_fragments_failed"], 1)
             self.assertEqual(report["layer_groups"][0]["repeat"], 4)
             self.assertTrue((root / STITCH_REPORT_NAME).exists())
             graph = SimGraph.load(root / MODEL_GRAPH_NAME)
             self.assertEqual(graph.validate(), [])
-            self.assertEqual(graph.source_frontend, "sglang_runtime_hook")
+            self.assertEqual(graph.graph_id, "fwx_online_model")
+            self.assertEqual(graph.source_frontend, "fwx_runtime_hook")
             self.assertEqual(graph.model_name, "synthetic")
+
+    def test_framework_comes_from_manifest_or_argument_never_a_default(self) -> None:
+        from roofsim.frontends.runtime_hook import MODEL_GRAPH_NAME, stitch_capture
+
+        with tempfile.TemporaryDirectory() as tmp:  # no manifest, no argument -> refuse
+            root = Path(tmp)
+            self._write_capture(root, None)
+            with self.assertRaisesRegex(ValueError, "framework"):
+                stitch_capture(root)
+            # explicit argument; source_frontend derived from it
+            report = stitch_capture(root, framework="fwy")
+            self.assertEqual(report["framework"], "fwy")
+            self.assertEqual(SimGraph.load(root / MODEL_GRAPH_NAME).source_frontend, "fwy_runtime_hook")
+        with tempfile.TemporaryDirectory() as tmp:  # manifest framework only; argument wins
+            root = Path(tmp)
+            self._write_capture(root, {"framework": "fwx", "subgraphs": []})
+            stitch_capture(root)
+            self.assertEqual(SimGraph.load(root / MODEL_GRAPH_NAME).source_frontend, "fwx_runtime_hook")
+            report = stitch_capture(root, framework="fwz", source_frontend="custom_src")
+            self.assertEqual(report["framework"], "fwz")
+            graph = SimGraph.load(root / MODEL_GRAPH_NAME)
+            self.assertEqual((graph.graph_id, graph.source_frontend), ("fwz_online_model", "custom_src"))
+
+    def test_stitcher_requires_source_frontend(self) -> None:
+        with self.assertRaises(TypeError):
+            build_model_graph({}, [])  # type: ignore[call-arg]
 
 
 class LiveCaptureScriptTest(unittest.TestCase):
