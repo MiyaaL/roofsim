@@ -90,13 +90,16 @@ python3 scripts/agent_runner.py run agent_d --issue 8 -p --receipt \
 
 CI (`.github/workflows/ci.yml`) runs on pushes to `main`, `feat/**`, `fix/**`, `test/**`,
 `chore/**` and on PRs to `main`; a per-SHA `concurrency` group lets the PR run cancel the
-duplicate push run for the same commit.
+duplicate push run for the same commit. The CI gate ignores such a cancelled `push` run whenever a
+`pull_request` run exists for the same workflow and SHA (regardless of run-id order); the PR run
+itself must still be `completed/success`. Every `gh` call is bounded by a timeout.
 
 ```bash
 # Agent D: opens the PR, then sets status:verified ONLY if every run for the head SHA is
 # completed/success (polls up to 30 min). Exit 0 = verified, 3 = CI pending, 1 = CI failed.
 python3 scripts/gh_ops.py open-pr --issue 12 --head fix/issue-12-x --title "..." --body-file pr.md --wait-ci 1800
-# Re-check later (PR already open):
+# Re-check later: re-running open-pr is idempotent (reuses the open PR, never rewrites its body),
+# or use mark-verified directly:
 python3 scripts/gh_ops.py mark-verified --issue 12 --head fix/issue-12-x --wait-ci 1800
 # Agent A / B: post-merge check of the main run for a merge commit
 python3 scripts/gh_ops.py main-ci --sha <merge-sha> --wait
@@ -129,8 +132,13 @@ Per Issue, `wave_runner.py`:
 4. On `status:verified`, records the PR URL / changed files and flags `high_risk` when
    `schemas/*.schema.json` or `docs/ARCHITECTURE.md` are touched. It re-checks the head SHA's CI
    (`--ci-wait SECONDS` to poll) and reports `ci-pending` / `ci-failed` instead of `verified`
-   unless every run is `completed/success`. An agent run that hits `--agent-timeout`
-   (receipt `status: timeout`) escalates with `needs:manager-arbitration`.
+   unless every run is `completed/success`. If Agent D's `open-pr` exited 3/1 (PR opened, CI
+   pending/failed, Issue left at `status:ready-for-review`) the wave reports the same
+   `ci-pending` / `ci-failed` instead of escalating; if CI has gone green meanwhile it sets
+   `status:verified` through the same CI-gated `mark_verified`. An agent run that hits
+   `--agent-timeout` (receipt `status: timeout`) escalates with `needs:manager-arbitration`;
+   the wave's own subprocess bound is the effective agent timeout (`--agent-timeout`, else
+   `runtime.agent_timeout_s`) + 300 s, unbounded only for an explicit `--agent-timeout 0`.
 5. Prints one Wave Summary table for Agent A:
    `issue | agent | branch | bounces | status | high_risk | pr_url | log_path`.
 

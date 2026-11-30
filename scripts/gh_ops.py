@@ -69,6 +69,19 @@ def _run_key(run: dict[str, Any]) -> str:
     return str(run.get("workflow_id") or run.get("path") or run.get("name") or "?")
 
 
+def _run_order(run: dict[str, Any]) -> tuple[str, int]:
+    """Chronological order: ``created_at`` first (ISO-8601 sorts lexically), then id."""
+    try:
+        run_id = int(run.get("id") or 0)
+    except (TypeError, ValueError):
+        run_id = 0
+    return (str(run.get("created_at") or ""), run_id)
+
+
+def _is_cancelled(run: dict[str, Any]) -> bool:
+    return run.get("status") == "completed" and run.get("conclusion") == "cancelled"
+
+
 def _run_line(run: dict[str, Any]) -> str:
     state = str(run.get("status") or "?")
     if state == "completed":
@@ -91,9 +104,15 @@ def summarize_ci(
     - no runs at all -> ``pending`` (Actions may not have registered the push yet);
     - any run not ``completed`` -> ``pending``;
     - any completed run whose conclusion is not ``success`` -> ``failure`` ...
-    - ... except a ``cancelled`` run superseded by a newer run of the same
-      workflow: ``ci.yml``'s per-SHA ``concurrency`` group cancels the
-      in-progress push run when the PR run for the same SHA starts;
+    - ... except an *expected* ``cancelled`` duplicate, which is ignored:
+
+      * a cancelled ``push`` run of a workflow that also has a ``pull_request``
+        run for the same SHA — ``ci.yml``'s per-SHA ``concurrency`` group lets
+        the PR run cancel the push run, and this holds regardless of which of
+        the two runs has the larger id (the PR run stays in the gate, so a
+        pending or failed PR run still blocks);
+      * a cancelled run superseded by a newer run of the same workflow and
+        event (e.g. a re-run after a manual cancel);
     - every event in ``require_events`` (e.g. ``pull_request`` once a PR is open)
       must have at least one run, otherwise ``pending``.
     """
@@ -104,13 +123,15 @@ def summarize_ci(
     considered: list[dict[str, Any]] = []
     superseded: list[dict[str, Any]] = []
     for group in by_workflow.values():
-        group.sort(key=lambda r: (int(r.get("id") or 0), str(r.get("created_at") or "")))
+        group.sort(key=_run_order)
+        has_pr_run = any(str(r.get("event") or "") == PR_EVENT for r in group)
         for idx, run in enumerate(group):
-            is_latest = idx == len(group) - 1
-            if (
-                not is_latest
-                and run.get("status") == "completed"
-                and run.get("conclusion") == "cancelled"
+            if _is_cancelled(run) and (
+                (has_pr_run and str(run.get("event") or "") == "push")
+                or any(
+                    str(later.get("event") or "") == str(run.get("event") or "")
+                    for later in group[idx + 1:]
+                )
             ):
                 superseded.append(run)
                 continue
@@ -358,6 +379,32 @@ class GitHubClient:
         pr.setdefault("url", pr.get("html_url", ""))
         return pr
 
+    def find_open_pr(self, head_branch: str, base: str | None = None) -> dict[str, Any] | None:
+        """Return the *open* PR from ``head_branch`` (into ``base`` if given), or ``None``."""
+        if self.dry_run:
+            print(f"[DRY-RUN] Would look up an open PR for {head_branch} in {self.repo}")
+            return None
+        mode = self._ensure_live_auth()
+        if mode == "gh":
+            cmd = [
+                "pr", "list", "--head", head_branch, "--state", "open",
+                "--json", "number,url,title,state,headRefName,headRefOid,baseRefName",
+            ]
+            if base:
+                cmd.extend(["--base", base])
+            items = json.loads(self._run_gh(cmd) or "[]")
+        else:
+            owner = self.repo.split("/", 1)[0]
+            params = {"head": f"{owner}:{head_branch}", "state": "open", "per_page": "10"}
+            if base:
+                params["base"] = base
+            items = self._rest("GET", f"/pulls?{urllib.parse.urlencode(params)}") or []
+        if not items:
+            return None
+        pr = dict(items[0])
+        pr.setdefault("url", pr.get("html_url", ""))
+        return pr
+
     def list_pr_files(self, pr_num: int) -> list[str]:
         """Return changed file paths for a PR (best-effort, empty on dry-run)."""
         if self.dry_run:
@@ -372,11 +419,16 @@ class GitHubClient:
         files = self._rest("GET", f"/pulls/{pr_num}/files?per_page=100") or []
         return [f.get("filename", "") for f in files if f.get("filename")]
 
+    def _check_output(self, cmd: list[str]) -> str:
+        """Run a ``gh`` command bounded by ``self.timeout`` (a hung call must never block forever)."""
+        try:
+            return subprocess.check_output(cmd, text=True, timeout=self.timeout).strip()
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"`{' '.join(cmd[:3])} ...` timed out after {self.timeout:g}s") from exc
+
     def _gh_api(self, endpoint: str) -> Any:
         """``gh api repos/<repo><endpoint>`` (``gh api`` has no ``--repo`` flag)."""
-        out = subprocess.check_output(
-            [self.gh_bin or "gh", "api", f"repos/{self.repo}{endpoint}"], text=True
-        ).strip()
+        out = self._check_output([self.gh_bin or "gh", "api", f"repos/{self.repo}{endpoint}"])
         return json.loads(out) if out else {}
 
     def _api_get(self, endpoint: str) -> Any:
@@ -497,7 +549,7 @@ class GitHubClient:
         cmd = [self.gh_bin or "gh", *args]
         if self.repo and not self.repo.startswith("<owner>"):
             cmd.extend(["--repo", self.repo])
-        return subprocess.check_output(cmd, text=True).strip()
+        return self._check_output(cmd)
 
     def sync_labels(self, labels: list[dict[str, str]]) -> None:
         if self.dry_run:
@@ -620,6 +672,10 @@ class GitHubClient:
 
         If CI is still pending (or failed) the PR stays open and the Issue keeps
         its current status; the result carries ``verified=False``.
+
+        Idempotent: when an open PR from ``head`` into ``base`` already exists
+        (e.g. re-running after a ``ci-pending`` exit) it is reused as-is — its
+        title/body are not rewritten — and only the CI gate is re-checked.
         """
         if f"Closes #{issue_num}" not in body:
             body = f"Closes #{issue_num}\n\n" + body
@@ -637,7 +693,13 @@ class GitHubClient:
             return out
         mode = self._ensure_live_auth()
         sha: str | None = None
-        if mode == "gh":
+        existing = self.find_open_pr(head, base)
+        if existing:
+            pr_url = existing.get("url") or existing.get("html_url") or ""
+            sha = existing.get("headRefOid") or (existing.get("head") or {}).get("sha")
+            res: dict[str, Any] = {**existing, "url": pr_url, "reused": True}
+            print(f"Reusing open PR #{existing.get('number')}: {pr_url} (re-checking CI)")
+        elif mode == "gh":
             pr_url = self._run_gh([
                 "pr", "create",
                 "--head", head,
@@ -645,7 +707,7 @@ class GitHubClient:
                 "--title", title,
                 "--body", body,
             ])
-            res: dict[str, Any] = {"url": pr_url}
+            res = {"url": pr_url}
             print(pr_url)
         else:
             res = self._rest("POST", "/pulls", {"title": title, "head": head, "base": base, "body": body})

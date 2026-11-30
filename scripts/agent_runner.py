@@ -16,6 +16,7 @@ Defaults:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime
 import json
@@ -45,6 +46,8 @@ DEFAULT_LOG_DIR = "/tmp/roofsim-agent-logs"
 DEFAULT_AGENT_TIMEOUT_S = 5400.0
 DEFAULT_DONE_GRACE_S = 120.0
 DEFAULT_STATUS_POLL_S = 60.0
+#: Per-request timeout of the done-status watcher's GitHub calls.
+STATUS_PROBE_TIMEOUT_S = 20.0
 #: Seconds between SIGTERM and SIGKILL when tearing down an agent's process group.
 KILL_GRACE_S = 10.0
 #: Exit code reported when the wall-clock limit fires (same as coreutils ``timeout``).
@@ -550,6 +553,46 @@ def _drain(stream: Any, sink: list[str]) -> threading.Thread | None:
     return t
 
 
+class _AsyncCheck:
+    """Run a boolean probe on a daemon thread; the caller never blocks on it.
+
+    ``start()`` launches one probe (ignored while one is in flight); ``result()``
+    is sticky-``True`` once any probe returned ``True``. Probe exceptions count
+    as ``False``.
+    """
+
+    def __init__(self, check: Callable[[], bool]) -> None:
+        self._check = check
+        self._thread: threading.Thread | None = None
+        self._done = threading.Event()
+
+    def idle(self) -> bool:
+        return self._thread is None or not self._thread.is_alive()
+
+    def start(self) -> None:
+        if not self.idle():
+            return
+
+        def _probe() -> None:
+            try:
+                if self._check():
+                    self._done.set()
+            except Exception:
+                pass
+
+        self._thread = threading.Thread(target=_probe, daemon=True)
+        self._thread.start()
+
+    def wait(self, timeout_s: float) -> bool:
+        """Join the in-flight probe for at most ``timeout_s`` seconds; return ``result()``."""
+        if self._thread is not None:
+            self._thread.join(timeout=timeout_s)
+        return self.result()
+
+    def result(self) -> bool:
+        return self._done.is_set()
+
+
 def supervise_agent(
     cmd: list[str],
     *,
@@ -605,6 +648,7 @@ def supervise_agent(
     start = clock()
     deadline = start + float(timeout_s) if timeout_s and timeout_s > 0 else None
     next_poll = start + max(0.0, float(poll_s)) if done_check else None
+    poller = _AsyncCheck(done_check) if done_check else None
     done_at: float | None = None
     outcome = OUTCOME_EXITED
 
@@ -616,13 +660,18 @@ def supervise_agent(
         if done_at is not None and now >= done_at + max(0.0, float(done_grace_s)):
             outcome = OUTCOME_DONE_GRACE
             break
-        if next_poll is not None and done_at is None and now >= next_poll:
-            try:
-                if done_check():
+        if poller is not None and done_at is None:
+            if poller.result():
+                done_at = now
+            elif next_poll is not None and now >= next_poll and poller.idle():
+                # The status probe runs off-thread: a hung GitHub call can only
+                # delay done-detection, never the wall-clock deadline above.
+                poller.start()
+                # Fast probes resolve within this tick; a hung one is abandoned
+                # after ``tick_s`` real seconds and re-checked on later ticks.
+                if poller.wait(max(0.0, float(tick_s))):
                     done_at = now
-            except Exception:
-                pass
-            next_poll = now + max(0.1, float(poll_s))
+                next_poll = now + max(0.1, float(poll_s))
         sleep(tick_s)
 
     if outcome != OUTCOME_EXITED:
@@ -630,6 +679,11 @@ def supervise_agent(
     for t in readers:
         if t is not None:
             t.join(timeout=5.0)
+    if capture:
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            with contextlib.suppress(Exception):
+                if stream is not None:
+                    stream.close()
 
     rc = proc.poll()
     if outcome == OUTCOME_TIMEOUT:
@@ -687,7 +741,8 @@ def make_issue_done_check(
             sys.path.insert(0, str(SCRIPTS_DIR))
         import gh_ops
 
-        client = gh_ops.GitHubClient(repo=gh_ops.detect_repo_slug(), retries=1)
+        # Bounded transport: every status probe times out (gh subprocess + REST).
+        client = gh_ops.GitHubClient(repo=gh_ops.detect_repo_slug(), retries=1, timeout=STATUS_PROBE_TIMEOUT_S)
 
     def current() -> str:
         issue = client.get_issue(issue_num) or {}

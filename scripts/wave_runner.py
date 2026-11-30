@@ -18,6 +18,8 @@ Key behaviours
   on exhaustion (or a fatal error) it adds ``needs:manager-arbitration`` and stops.
 - Re-checks the head SHA's CI before reporting ``verified``: anything not
   ``completed/success`` is reported as ``ci-pending`` / ``ci-failed`` instead.
+  A verifier whose ``open-pr`` exited 3/1 (PR opened, CI pending/failed, Issue
+  left at ready-for-review) is reported the same way, not escalated.
 - An agent run that hits its wall-clock limit (receipt ``status: timeout``)
   escalates with ``needs:manager-arbitration``.
 - Prints a concise Wave Summary table for Agent A.
@@ -55,6 +57,9 @@ CI_FAILED_STATUS = "ci-failed"
 #: Receipt status agent_runner emits when an agent run hits its wall-clock limit.
 AGENT_TIMEOUT_STATUS = "timeout"
 DEFAULT_CI_WAIT_S = 0.0
+#: Margin above the agent's wall-clock limit before the wave kills a wedged agent_runner
+#: (covers process-group teardown, the done-grace period and receipt writing).
+OUTER_TIMEOUT_MARGIN_S = 300.0
 
 HIGH_RISK_PATTERNS = ("schemas/*.schema.json", "docs/ARCHITECTURE.md")
 
@@ -145,6 +150,33 @@ def _rev_parse(ref: str, cwd: Path | str | None = None) -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def effective_agent_timeout(timeout_s: float | None = None) -> float | None:
+    """The wall-clock limit agent_runner will actually apply (``None`` = unlimited).
+
+    ``timeout_s`` (``--agent-timeout``) wins; otherwise the same
+    ``runtime.agent_timeout_s`` resolution agent_runner uses (default + local
+    config), falling back to its module default. ``<= 0`` means unlimited.
+    """
+    import agent_runner  # sibling script; imported lazily (it is heavier than gh_ops)
+
+    if timeout_s is None:
+        try:
+            cfg = agent_runner.load_effective_config()
+            return agent_runner.resolve_supervision(cfg, argparse.Namespace(timeout=None))["timeout_s"]
+        except Exception:  # unreadable config: agent_runner falls back to the same default
+            timeout_s = agent_runner.DEFAULT_AGENT_TIMEOUT_S
+    return float(timeout_s) if float(timeout_s) > 0 else None
+
+
+def outer_timeout_for(timeout_s: float | None = None) -> float | None:
+    """Safety bound for the ``agent_runner`` subprocess: effective limit + margin.
+
+    Only an *explicitly* unlimited agent timeout (``0``) leaves it unbounded.
+    """
+    effective = effective_agent_timeout(timeout_s)
+    return effective + OUTER_TIMEOUT_MARGIN_S if effective is not None else None
+
+
 def default_agent_runner(
     agent_id: str,
     issue_num: int,
@@ -177,7 +209,7 @@ def default_agent_runner(
     ]
     if timeout_s is not None:
         cmd.extend(["--timeout", f"{float(timeout_s):g}"])
-    outer = float(timeout_s) + 300.0 if timeout_s and timeout_s > 0 else None
+    outer = outer_timeout_for(timeout_s)
     try:
         proc = subprocess.run(
             cmd,
@@ -367,10 +399,56 @@ class WaveOrchestrator:
         except Exception as exc:
             return {"state": gh_ops.CI_PENDING, "reason": f"CI lookup failed: {exc}", "runs": []}
 
+    def _open_pr_for(self, branch: str) -> dict[str, Any] | None:
+        try:
+            pr = self.github.find_pr_for_branch(branch)
+        except Exception:
+            return None
+        if not pr or str(pr.get("state") or "open").lower() != "open":
+            return None
+        return pr
+
+    def _gate_verified(self, issue_num: int, branch: str, pr: dict[str, Any]) -> dict[str, Any]:
+        """Set ``status:verified`` through the CI-gated ``mark_verified`` (never directly)."""
+        sha = pr.get("headRefOid") or (pr.get("head") or {}).get("sha") or None
+        try:
+            res = self.github.mark_verified(
+                issue_num,
+                branch,
+                sha=sha,
+                pr_url=pr.get("url") or pr.get("html_url") or "",
+                poll_s=self.ci_poll_s,
+            ) or {}
+        except Exception as exc:
+            return {"state": gh_ops.CI_PENDING, "reason": f"mark-verified failed: {exc}", "runs": []}
+        if res.get("verified"):
+            return res.get("ci") or {"state": gh_ops.CI_SUCCESS, "reason": "", "runs": []}
+        ci = dict(res.get("ci") or {})
+        if ci.get("state") == gh_ops.CI_SUCCESS or not ci:
+            ci = {"state": gh_ops.CI_PENDING, "reason": "status:verified could not be set", "runs": []}
+        return ci
+
     def _finalize_verified(self, record: dict[str, Any], branch: str) -> dict[str, Any]:
         pr = self.github.find_pr_for_branch(branch)
         if not pr:
             return self._escalate(record, "verified but no PR found for branch")
+        return self._finalize_pr(record, record["issue"], branch, pr, issue_verified=True)
+
+    def _finalize_pr(
+        self,
+        record: dict[str, Any],
+        issue_num: int,
+        branch: str,
+        pr: dict[str, Any],
+        *,
+        issue_verified: bool,
+    ) -> dict[str, Any]:
+        """Report ``verified`` / ``ci-pending`` / ``ci-failed`` for an opened PR.
+
+        ``issue_verified=False``: Agent D opened the PR but ``open-pr``'s CI gate
+        kept the Issue at ready-for-review. If CI has turned green since, the
+        wave applies the same gate (``mark_verified``) before reporting verified.
+        """
         pr_num = pr.get("number")
         record["pr_url"] = pr.get("url") or pr.get("html_url", "")
         files = self.github.list_pr_files(pr_num) if pr_num is not None else []
@@ -378,6 +456,8 @@ class WaveOrchestrator:
         record["high_risk"] = is_high_risk(record["files_changed"])
         # status:verified is only trustworthy with green CI on the head SHA.
         ci = self._check_ci(branch, pr)
+        if ci.get("state") == gh_ops.CI_SUCCESS and not issue_verified:
+            ci = self._gate_verified(issue_num, branch, pr)
         record["ci"] = ci.get("state", gh_ops.CI_PENDING)
         if ci.get("state") == gh_ops.CI_SUCCESS:
             record["status"] = "verified"
@@ -454,6 +534,13 @@ class WaveOrchestrator:
 
             if status == "status:verified":
                 return self._finalize_verified(record, branch)
+            if status == "status:ready-for-review":
+                # ``open-pr`` exits 3 (CI pending) / 1 (CI failed) and leaves the
+                # Issue at ready-for-review once it has opened the PR: that is a
+                # CI outcome, not a verifier failure.
+                pr = self._open_pr_for(branch)
+                if pr:
+                    return self._finalize_pr(record, issue_num, branch, pr, issue_verified=False)
             if status == "status:changes-requested":
                 record["bounces"] += 1
                 if record["bounces"] >= self.max_bounces:

@@ -105,6 +105,7 @@ class FakeGitHub:
         self.ci_reason = ci_reason
         self.added_labels: list[tuple[int, str]] = []
         self.ci_calls: list[dict] = []
+        self.mark_verified_calls: list[dict] = []
 
     def get_issue(self, issue_num: int) -> dict:
         return json.loads(json.dumps(self.issue))
@@ -124,6 +125,14 @@ class FakeGitHub:
     def ci_status(self, head_sha: str, **kwargs) -> dict:
         self.ci_calls.append({"head_sha": head_sha, **kwargs})
         return {"state": self.ci_state, "reason": self.ci_reason, "runs": []}
+
+    def mark_verified(self, issue_num: int, head: str, **kwargs) -> dict:
+        self.mark_verified_calls.append({"issue": issue_num, "head": head, **kwargs})
+        ci = {"state": self.ci_state, "reason": self.ci_reason, "runs": []}
+        if self.ci_state != gh_ops.CI_SUCCESS:
+            return {"verified": False, "ci": ci}
+        self.set_status("status:verified")
+        return {"verified": True, "ci": ci}
 
     def add_label(self, issue_num: int, label: str) -> None:
         self.added_labels.append((issue_num, label))
@@ -366,6 +375,7 @@ class TestOpenPrGate(unittest.TestCase):
         pr_payload = {"html_url": "https://pr/3", "number": 3, "head": {"sha": "abc"}}
         gate = {"verified": True, "ci": {"state": gh_ops.CI_SUCCESS}}
         with mock.patch.object(client, "_ensure_live_auth", return_value="rest"), \
+             mock.patch.object(client, "find_open_pr", return_value=None), \
              mock.patch.object(client, "_rest", return_value=pr_payload) as rest, \
              mock.patch.object(client, "mark_verified", return_value=gate) as gate_mock:
             out = client.open_pr(70, "feat/x", "main", "title", "body", wait_ci=1800)
@@ -379,6 +389,7 @@ class TestOpenPrGate(unittest.TestCase):
     def test_open_pr_reports_unverified_when_gate_is_pending(self) -> None:
         client = self._client()
         with mock.patch.object(client, "_ensure_live_auth", return_value="rest"), \
+             mock.patch.object(client, "find_open_pr", return_value=None), \
              mock.patch.object(client, "_rest", return_value={"html_url": "u", "number": 1}), \
              mock.patch.object(
                  client, "mark_verified", return_value={"verified": False, "ci": {"state": gh_ops.CI_PENDING}}
@@ -816,6 +827,387 @@ class TestRealProcessGroupKill(unittest.TestCase):
                 if alive:
                     time.sleep(0.05)
             self.assertFalse(alive, "grandchild survived the process-group kill")
+
+
+# --------------------------------------------------------------------------- #
+# 7. Review round 1 regressions (Agent D blockers on 33efe53)
+# --------------------------------------------------------------------------- #
+class TestCancelledDuplicateOrdering(unittest.TestCase):
+    """Blocker 3: a cancelled push duplicate must never depend on run-id order."""
+
+    def _pr(self, run_id: int, **kw) -> dict:
+        return _run(run_id=run_id, event="pull_request", **kw)
+
+    def test_push_newer_than_pr_in_progress_then_cancelled(self) -> None:
+        pr_ok = self._pr(10)
+        push_running = _run(run_id=11, status="in_progress", conclusion=None)
+        self.assertEqual(gh_ops.summarize_ci([pr_ok, push_running])["state"], gh_ops.CI_PENDING)
+        push_cancelled = _run(run_id=11, conclusion="cancelled")
+        res = gh_ops.summarize_ci([pr_ok, push_cancelled], require_events=(gh_ops.PR_EVENT,))
+        self.assertEqual(res["state"], gh_ops.CI_SUCCESS, res)
+
+    def test_push_older_than_pr_cancelled(self) -> None:
+        res = gh_ops.summarize_ci(
+            [_run(run_id=5, conclusion="cancelled"), self._pr(6)], require_events=(gh_ops.PR_EVENT,)
+        )
+        self.assertEqual(res["state"], gh_ops.CI_SUCCESS, res)
+
+    def test_cancelled_push_does_not_hide_a_pending_or_failed_pr_run(self) -> None:
+        cancelled = _run(run_id=12, conclusion="cancelled")
+        pending = gh_ops.summarize_ci([self._pr(10, status="in_progress", conclusion=None), cancelled])
+        self.assertEqual(pending["state"], gh_ops.CI_PENDING)
+        failed = gh_ops.summarize_ci([self._pr(10, conclusion="failure"), cancelled])
+        self.assertEqual(failed["state"], gh_ops.CI_FAILURE)
+
+    def test_lone_cancelled_push_is_failure(self) -> None:
+        res = gh_ops.summarize_ci([_run(run_id=3, conclusion="cancelled")])
+        self.assertEqual(res["state"], gh_ops.CI_FAILURE)
+
+    def test_cancelled_pr_run_superseded_by_rerun_is_ignored(self) -> None:
+        res = gh_ops.summarize_ci([self._pr(20), self._pr(4, conclusion="cancelled")])
+        self.assertEqual(res["state"], gh_ops.CI_SUCCESS, res)
+
+    def test_latest_pr_run_cancelled_is_failure(self) -> None:
+        res = gh_ops.summarize_ci(
+            [_run(run_id=1), self._pr(2, conclusion="cancelled")], require_events=(gh_ops.PR_EVENT,)
+        )
+        self.assertEqual(res["state"], gh_ops.CI_FAILURE)
+
+
+class _FakeRepo:
+    """Stateful fake GitHub backend shared by the REST and gh transport fakes."""
+
+    SHA = "c" * 40
+
+    def __init__(self) -> None:
+        self.prs: list[dict] = []
+        self.runs: list[dict] = [_run(run_id=1)]
+        self.labels = {"status:ready-for-review"}
+        self.comments: list[str] = []
+        self.pr_creates = 0
+        self.pr_edits = 0
+
+    def open_prs(self) -> list[dict]:
+        return [p for p in self.prs if p["state"] == "open"]
+
+    def create_pr(self, body: str) -> dict:
+        self.pr_creates += 1
+        if self.open_prs():
+            raise RuntimeError("A pull request already exists for o:feat/x.")
+        pr = {"number": 7, "html_url": "https://pr/7", "state": "open", "body": body,
+              "head": {"sha": self.SHA}}
+        self.prs.append(pr)
+        # GitHub registers the pull_request run shortly after the PR opens.
+        self.runs.append(_run(run_id=2, event="pull_request", status="in_progress", conclusion=None))
+        return pr
+
+    def finish_pr_run(self) -> None:
+        self.runs[-1] = _run(run_id=2, event="pull_request")
+
+    # REST surface -------------------------------------------------------
+    def rest(self, method: str, endpoint: str, payload=None):
+        if method == "GET" and endpoint.startswith("/pulls?"):
+            return [dict(p) for p in self.open_prs()]
+        if method == "POST" and endpoint == "/pulls":
+            return dict(self.create_pr(payload["body"]))
+        if method == "PATCH" and endpoint.startswith("/pulls/"):
+            self.pr_edits += 1
+            return {}
+        if method == "GET" and endpoint.startswith("/actions/runs?"):
+            return {"workflow_runs": list(self.runs)}
+        if method == "POST" and endpoint.endswith("/comments"):
+            self.comments.append(payload["body"])
+            return {}
+        if method == "GET" and endpoint.startswith("/issues/"):
+            return {"labels": [{"name": n} for n in sorted(self.labels)]}
+        if method == "PATCH" and endpoint.startswith("/issues/"):
+            self.labels = set(payload["labels"])
+            return {}
+        raise AssertionError(f"unexpected REST call {method} {endpoint}")
+
+    # gh CLI surface -----------------------------------------------------
+    def gh(self, cmd: list[str], **kwargs) -> str:
+        assert kwargs.get("timeout"), "every gh call must be bounded by a timeout"
+        args = cmd[1:]
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([
+                {"number": p["number"], "url": p["html_url"], "state": "OPEN", "headRefOid": self.SHA}
+                for p in self.open_prs()
+            ])
+        if args[:2] == ["pr", "create"]:
+            return self.create_pr(args[args.index("--body") + 1])["html_url"]
+        if args[:2] == ["pr", "edit"]:
+            self.pr_edits += 1
+            return ""
+        if args[0] == "api" and "/git/ref/heads/" in args[1]:
+            return json.dumps({"object": {"sha": self.SHA}})
+        if args[0] == "api" and "/actions/runs?" in args[1]:
+            return json.dumps({"workflow_runs": list(self.runs)})
+        if args[:2] == ["issue", "comment"]:
+            self.comments.append(args[args.index("--body") + 1])
+            return ""
+        if args[:2] == ["issue", "edit"]:
+            for i, a in enumerate(args):
+                if a == "--remove-label":
+                    self.labels.discard(args[i + 1])
+            for i, a in enumerate(args):
+                if a == "--add-label":
+                    self.labels.add(args[i + 1])
+            return ""
+        raise AssertionError(f"unexpected gh call {args}")
+
+
+class TestOpenPrIdempotentRetry(unittest.TestCase):
+    """Blocker 1: re-running open-pr after a ci-pending exit reuses the open PR."""
+
+    _REAL_CLIENT = gh_ops.GitHubClient
+
+    def _client(self, repo: _FakeRepo, mode: str) -> tuple[gh_ops.GitHubClient, contextlib.ExitStack]:
+        client = self._REAL_CLIENT(repo="o/r", dry_run=False, sleep_func=lambda s: None)
+        stack = contextlib.ExitStack()
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        if mode == "rest":
+            client.gh_bin = None
+            client.token = "t"
+            stack.enter_context(mock.patch.object(client, "_rest", side_effect=repo.rest))
+        else:
+            client.gh_bin = "/fake/gh"
+            stack.enter_context(
+                mock.patch.object(gh_ops.subprocess, "check_output", side_effect=repo.gh)
+            )
+        return client, stack
+
+    def test_pending_then_retry_verifies_without_recreating_pr(self) -> None:
+        for mode in ("rest", "gh"):
+            with self.subTest(transport=mode):
+                repo = _FakeRepo()
+                client, stack = self._client(repo, mode)
+                with stack:
+                    first = client.open_pr(70, "feat/x", "main", "T", "original body")
+                    self.assertFalse(first["verified"])
+                    self.assertEqual(first["ci"]["state"], gh_ops.CI_PENDING)
+                    self.assertNotIn("status:verified", repo.labels)
+
+                    repo.finish_pr_run()
+                    second = client.open_pr(70, "feat/x", "main", "T2", "rewritten body")
+                self.assertTrue(second["verified"], second)
+                self.assertTrue(second.get("reused"))
+                self.assertEqual(repo.pr_creates, 1)
+                self.assertEqual(repo.pr_edits, 0)
+                self.assertIn("original body", repo.prs[0]["body"])
+                self.assertIn("status:verified", repo.labels)
+                self.assertNotIn("status:ready-for-review", repo.labels)
+
+    def test_cli_retry_exit_codes_pending_then_success(self) -> None:
+        repo = _FakeRepo()
+        argv = ["open-pr", "--issue", "70", "--head", "feat/x", "--title", "T"]
+
+        def make_client(*a, **kw):
+            client, stack = self._client(repo, "rest")
+            self.addCleanup(stack.close)
+            stack.__enter__()
+            return client
+
+        with mock.patch.object(gh_ops, "GitHubClient", side_effect=make_client), \
+             mock.patch.object(gh_ops, "detect_repo_slug", return_value="o/r"):
+            self.assertEqual(gh_ops.main(argv), 3)
+            repo.finish_pr_run()
+            self.assertEqual(gh_ops.main(argv), 0)
+        self.assertEqual(repo.pr_creates, 1)
+
+
+class TestWaveVerifierCiExitCodes(unittest.TestCase):
+    """Blocker 2: real open-pr exits (3/1, Issue left at ready-for-review) are CI outcomes."""
+
+    def _run(self, gh, verifier_rc, *, open_pr=True):
+        def runner(agent_id, issue_num, **kwargs):
+            if agent_id == "agent_c":
+                gh.set_status("status:ready-for-review")
+                return {"returncode": 0}
+            if open_pr:
+                gh.pr = {"number": 9, "url": "https://pr/9", "state": "OPEN", "headRefOid": "b" * 40}
+            return {"returncode": verifier_rc}  # Issue stays at status:ready-for-review
+
+        return wave_runner.WaveOrchestrator(
+            [70], github=gh, runner=runner, prepare_worktrees=False, parallel=1
+        ).run()[0]
+
+    def test_exit_3_pending_reports_ci_pending_without_escalation(self) -> None:
+        gh = FakeGitHub(_issue(), ci_state=gh_ops.CI_PENDING, ci_reason="in progress")
+        rec = self._run(gh, 3)
+        self.assertEqual(rec["status"], wave_runner.CI_PENDING_STATUS)
+        self.assertEqual(rec["pr_url"], "https://pr/9")
+        self.assertEqual(gh.added_labels, [])
+        self.assertEqual(gh.ci_calls[0]["head_sha"], "b" * 40)
+        self.assertEqual(gh.mark_verified_calls, [])
+        self.assertEqual(wave_runner.status_of(gh.issue), "status:ready-for-review")
+
+    def test_exit_1_failed_reports_ci_failed_without_escalation(self) -> None:
+        gh = FakeGitHub(_issue(), ci_state=gh_ops.CI_FAILURE, ci_reason="failed run(s)")
+        rec = self._run(gh, 1)
+        self.assertEqual(rec["status"], wave_runner.CI_FAILED_STATUS)
+        self.assertEqual(gh.added_labels, [])
+        self.assertTrue(any("CI failed" in b for b in rec["blockers"]))
+
+    def test_ci_green_by_recheck_sets_verified_through_the_gate(self) -> None:
+        gh = FakeGitHub(_issue(), ci_state=gh_ops.CI_SUCCESS)
+        rec = self._run(gh, 3)
+        self.assertEqual(rec["status"], "verified")
+        self.assertEqual(len(gh.mark_verified_calls), 1)
+        self.assertEqual(gh.mark_verified_calls[0]["sha"], "b" * 40)
+        self.assertEqual(wave_runner.status_of(gh.issue), "status:verified")
+
+    def test_nonzero_exit_without_pr_still_escalates(self) -> None:
+        gh = FakeGitHub(_issue())
+        rec = self._run(gh, 2, open_pr=False)
+        self.assertEqual(rec["status"], "escalated")
+        self.assertIn((70, wave_runner.ESCALATION_LABEL), gh.added_labels)
+
+    def test_closed_pr_is_not_a_ci_outcome(self) -> None:
+        gh = FakeGitHub(_issue(), pr={"number": 1, "url": "u", "state": "CLOSED"})
+        rec = self._run(gh, 3, open_pr=False)
+        self.assertEqual(rec["status"], "escalated")
+
+
+class TestOuterSafetyTimeout(unittest.TestCase):
+    """Blocker 4: the wave's outer bound is finite with the default configuration."""
+
+    def _outer(self, timeout_s=None):
+        completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="{}", stderr="")
+        with mock.patch.object(wave_runner.subprocess, "run", return_value=completed) as run_mock:
+            wave_runner.default_agent_runner(
+                "agent_c", 70, worktree="/tmp/wt", branch="feat/x", role="dev", timeout_s=timeout_s
+            )
+        return run_mock.call_args
+
+    def test_default_config_gives_finite_margin_above_5400(self) -> None:
+        call = self._outer()
+        self.assertNotIn("--timeout", call.args[0])
+        self.assertEqual(call.kwargs["timeout"], 5400.0 + wave_runner.OUTER_TIMEOUT_MARGIN_S)
+
+    def test_local_config_override_is_honoured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "agents.local.json"
+            local.write_text(json.dumps({"runtime": {"agent_timeout_s": 600}}), encoding="utf-8")
+            with mock.patch.dict("os.environ", {agent_runner.LOCAL_CONFIG_ENV: str(local)}):
+                call = self._outer()
+        self.assertEqual(call.kwargs["timeout"], 600.0 + wave_runner.OUTER_TIMEOUT_MARGIN_S)
+
+    def test_explicit_unlimited_is_unbounded(self) -> None:
+        call = self._outer(0)
+        self.assertEqual(call.args[0][call.args[0].index("--timeout") + 1], "0")
+        self.assertIsNone(call.kwargs["timeout"])
+
+    def test_unreadable_config_falls_back_to_module_default(self) -> None:
+        with mock.patch.object(agent_runner, "load_effective_config", side_effect=ValueError("bad")):
+            self.assertEqual(
+                wave_runner.outer_timeout_for(None),
+                agent_runner.DEFAULT_AGENT_TIMEOUT_S + wave_runner.OUTER_TIMEOUT_MARGIN_S,
+            )
+
+
+class TestBlockingGitHubCalls(unittest.TestCase):
+    """Blocker 5: a hung GitHub call can delay neither agent termination nor CI waits."""
+
+    @unittest.skipUnless(hasattr(__import__("os"), "killpg"), "POSIX process groups only")
+    def test_blocking_done_check_cannot_postpone_the_wall_clock_limit(self) -> None:
+        import os
+        import threading
+        import time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        probes: list[float] = []
+
+        def hung_done_check() -> bool:
+            probes.append(time.monotonic())
+            release.wait(120)  # a GitHub status request that never returns
+            return False
+
+        started = time.monotonic()
+        result = agent_runner.supervise_agent(
+            [sys.executable, "-c", "import time; time.sleep(120)"],
+            cwd=tempfile.gettempdir(),
+            env=dict(os.environ),
+            capture=True,
+            timeout_s=1.5,
+            done_check=hung_done_check,
+            poll_s=0.0,
+            tick_s=0.05,
+            kill_grace_s=2.0,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(result["outcome"], agent_runner.OUTCOME_TIMEOUT)
+        self.assertEqual(result["returncode"], agent_runner.TIMEOUT_EXIT_CODE)
+        self.assertLess(elapsed, 15.0)
+        self.assertEqual(len(probes), 1, "a hung probe must not be stacked up")
+
+    def test_fake_clock_blocking_probe_still_times_out(self) -> None:
+        import threading
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        proc = _FakeProc([0.0])
+        clock = _Clock()
+        proc._now = clock.now
+        result = agent_runner.supervise_agent(
+            ["fake-agent"], cwd="/tmp", env={}, capture=True,
+            timeout_s=5.0, done_check=lambda: release.wait(120), poll_s=1.0,
+            tick_s=0.01, kill_grace_s=0.0,
+            popen=_popen(proc, []), killer=lambda p, sig: None,
+            clock=clock, sleep=lambda s: clock.sleep(1.0),
+        )
+        self.assertEqual(result["outcome"], agent_runner.OUTCOME_TIMEOUT)
+
+    def test_gh_calls_pass_a_timeout_and_map_expiry_to_error(self) -> None:
+        client = gh_ops.GitHubClient(repo="o/r", timeout=7.0)
+        client.gh_bin = "/fake/gh"
+        seen: list[dict] = []
+
+        def hung(cmd, **kwargs):
+            seen.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+        with mock.patch.object(gh_ops.subprocess, "check_output", side_effect=hung):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                client.get_issue(70)
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                client.list_workflow_runs("abc")
+        self.assertTrue(seen and all(k.get("timeout") == 7.0 for k in seen))
+
+    def test_wait_for_ci_respects_its_deadline_across_hung_fetches(self) -> None:
+        client = gh_ops.GitHubClient(repo="o/r", timeout=5.0)
+        client.gh_bin = "/fake/gh"
+        clock = _Clock()
+        client._clock = clock
+        client._sleep = clock.sleep
+
+        def hung(cmd, **kwargs):
+            clock.sleep(kwargs["timeout"])  # the bounded call burns its full timeout
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        with mock.patch.object(gh_ops.subprocess, "check_output", side_effect=hung):
+            res = client.ci_status("abc", wait_s=60.0, poll_s=10.0)
+        self.assertEqual(res["state"], gh_ops.CI_PENDING)
+        self.assertIn("timed out", res["reason"])
+        self.assertLessEqual(clock.now[0], 60.0 + 5.0)
+
+    @unittest.skipUnless(__import__("os").name == "posix", "POSIX shell script")
+    def test_real_hung_gh_binary_is_killed_by_timeout(self) -> None:
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_gh = Path(tmp) / "gh"
+            fake_gh.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+            os.chmod(fake_gh, 0o755)
+            client = gh_ops.GitHubClient(repo="o/r", timeout=0.5)
+            client.gh_bin = str(fake_gh)
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                client.get_issue(70)
+            self.assertLess(time.monotonic() - started, 10.0)
 
 
 # --------------------------------------------------------------------------- #
