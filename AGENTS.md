@@ -133,3 +133,14 @@ Before Agent D opens a PR for any Issue, ALL items must pass:
 | **High-risk** | PR touches `schemas/*.schema.json` or `docs/ARCHITECTURE.md` | Requires explicit **Agent A + human** sign-off. `wave_runner.py` sets `high_risk=YES` and never merges it. |
 | **Low-risk** | Verified PR that does not touch the high-risk paths | Agent A may merge after reviewing the compact receipt/verification evidence. |
 | **Never** | Anything | No agent or `wave_runner.py` auto-merges to `main`; the merge gate is always Agent A / human. |
+
+---
+
+## 7. Framework- and recipe-neutral core
+
+RoofSim's core must stay **framework- and recipe-neutral**: it may face many serving frameworks and operator recipes.
+
+- **Rule**: knowledge about a specific framework (vLLM, SGLang, TRT-LLM, …), kernel library (DeepGEMM, FlashInfer, DeepEP, …), model family, fusion preset, or quantisation / operator recipe belongs in **data** (versioned files under `configs/`) or in a **pluggable adapter registered by name** — never in a core code path. Adding a framework or recipe must need no change under `src/roofsim/{ir,passes,cost,engine,hardware,des}`.
+- **Violations**: framework / kernel-library / model-family names as identifiers, string literals, defaults, `if framework == ...` branches, dict keys or registry entries in `src/roofsim/**`; quantisation recipes or dequant paths as Python constants; closed schema enums that reject a new framework or recipe.
+- **Where it goes instead**: JSON rule packs / presets / recipes under `configs/`, loaded by a generic, name-keyed registry; tests and fixtures may name frameworks freely.
+- **Guard**: `tests/test_framework_neutrality.py` (stdlib, runs in CI) scans `src/roofsim/**/*.py` code tokens (not comments/docstrings) for a maintained word list. Existing hits live in a shrink-only allow-list keyed by file + identifier with the Issue that removes them; a **new** hit fails the suite, and so does an allow-listed hit that has disappeared (delete its entry). Never extend the allow-list to land a feature.
