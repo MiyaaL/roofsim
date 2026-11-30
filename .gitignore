@@ -44,3 +44,6 @@ configs/agents/*.local.json
 configs/agents/*.local.yaml
 configs/agents/.env*
 .claude/settings.local.json
+
+# Maintainer review screenshots (local only)
+/issues/
