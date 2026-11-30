@@ -371,6 +371,31 @@ class LayerFoldingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             find_repeated_blocks(_block_graph(2), min_repeat=1)
 
+    def test_alignment_prefers_narrowest_layer_interface(self) -> None:
+        """A pre-stack add that looks like the residual add stays outside the template (#58).
+
+        ``patch + pos`` before the first layer is structurally equal to every
+        layer's residual add, so the block could start at it (two values cross
+        each copy boundary: the branch output and the stream) or at the norm
+        (only the residual stream crosses).  The narrower interface wins.
+        """
+        for n in (2, 3, 4):
+            with self.subTest(layers=n):
+                flat = _block_graph(n)
+                flat.nodes.insert(1, SimNode("pos", OpType.EMBEDDING, inputs=[_t("pid", ["B"], "int32")],
+                                             weights=[_t("wp", [64, 8])], outputs=[_t("p", ["B", 8])]))
+                flat.nodes.insert(2, SimNode("padd", OpType.ELEMENTWISE, inputs=[_t("a", ["B", 8]), _t("b", ["B", 8])],
+                                             outputs=[_t("y", ["B", 8])]))
+                flat.edges = [e for e in flat.edges if e.src != "emb"]
+                flat.edges += [SimEdge("emb", "padd"), SimEdge("pos", "padd"), SimEdge("padd", "norm0"),
+                               SimEdge("padd", "add0")]
+                self.assertEqual(flat.validate(), [])
+                folded = fold_repeated_blocks(flat)
+                self.assertEqual([g.repeat for g in folded.layer_groups], [n])
+                grouped = {nd.node_id for nd in folded.nodes if nd.layer_group_id}
+                self.assertEqual(grouped, {"norm0", "qkv0", "attn0", "o0", "add0"})
+                self.assertEqual(_multiset(folded.expand_layer_groups()), _multiset(flat))
+
 
 class TorchFreeImportTest(unittest.TestCase):
     def test_frontends_import_without_torch(self) -> None:

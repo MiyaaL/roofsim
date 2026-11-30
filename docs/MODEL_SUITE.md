@@ -1,7 +1,7 @@
-# Production Model Suite (M4-01, Issue #34)
+# Production Model Suite (M4-01, Issues #34, #58)
 
 Regression coverage for real production model families **as implemented in
-SGLang** (and, import-gated, vLLM). Each model is built from a reduced
+SGLang and in vLLM**. Each model is built from a reduced
 HuggingFace `config.json` on the **meta device** (no weights, zero GPU),
 captured offline with `roofsim.frontends.fx_capture.capture_fx` for one
 prefill and one decode step, then lowered and simulated.
@@ -10,11 +10,12 @@ prefill and one decode step, then lowered and simulated.
 | :--- | :--- |
 | Manifests (families, reduced configs, expected traits, allow-lists) | `configs/model_suite/sglang.json`, `configs/model_suite/vllm.json` |
 | SGLang capture harness (test-only, all SGLang-specific code) | `tests/model_suite/sglang_harness.py` |
-| vLLM capture harness (import-gated, **never run**) | `tests/model_suite/vllm_harness.py` |
+| vLLM capture harness (test-only, all vLLM-specific code) | `tests/model_suite/vllm_harness.py` |
 | Subprocess entry point | `tests/model_suite/run_capture.py` |
 | Torch-free assertions | `tests/model_suite/checks.py`, `tests/model_suite/simulation.py` |
+| Cross-framework comparison + committed SGLang reference summary | `tests/model_suite/cross_framework.py`, `tests/model_suite/sglang_reference_summary.json` |
 | Suites | `tests/model_suite/test_sglang_model_suite.py`, `tests/model_suite/test_vllm_model_suite.py` |
-| Generic frontend unit tests | `tests/test_frontend_module_scopes.py` (torch-free), `tests/test_frontend_runtime_patterns.py` (torch) |
+| Generic frontend unit tests | `tests/test_frontend_module_scopes.py`, `tests/test_frontend_vllm_rules.py` (torch-free), `tests/test_frontend_runtime_patterns.py` (torch) |
 
 ## Running
 
@@ -32,6 +33,24 @@ ROOFSIM_SGLANG_SUITE_REPORT=/tmp/sglang_coverage.json <python> -m pytest tests/m
 Without torch or sglang (GitHub CI) the suites skip cleanly; the manifest
 format, the structural checks and the module-scope machinery are still covered
 by torch-free unit tests.
+
+### Running the vLLM suite
+
+vLLM and SGLang cannot share one environment. The vLLM suite runs in the
+isolated `roofsim-vllm` environment (Python 3.12, `roofsim` editable with
+`.[dev,server,yaml,schema]`, `vllm==0.34.0`, which pulls `torch 2.14.0+cu130`
+and `transformers 5.22.2`). It needs no GPU and downloads no weights:
+
+```bash
+V=/mnt/cpfs/zbl-cpfs-new/USERS/miyaa/work/envs/roofsim-vllm/bin/python   # host-specific path
+# ~55 s, one subprocess per family, in parallel
+CUDA_VISIBLE_DEVICES="" $V -m pytest -o addopts="" tests/model_suite/test_vllm_model_suite.py -v
+ROOFSIM_VLLM_SUITE_REPORT=/tmp/vllm_coverage.json CUDA_VISIBLE_DEVICES="" $V -m pytest tests/model_suite/test_vllm_model_suite.py
+CUDA_VISIBLE_DEVICES="" $V tests/model_suite/run_capture.py --framework vllm --family deepseek_v3_mla_moe --out /tmp/cap
+```
+
+In `roofsim-dev` (no vllm) and on GitHub CI, every vLLM test skips with the
+reason `torch + vllm not installed`.
 
 ### How a model is captured (SGLang)
 
@@ -52,6 +71,46 @@ by torch-free unit tests.
 4. `capture_fx(trace_mode="export")` uses dynamic `B`, `S_new`, `S_ctx`. The
    step returns the logits of the last position per sequence.
 
+### How a model is captured (vLLM)
+
+1. `VLLM_TARGET_DEVICE=cpu` and `CUDA_VISIBLE_DEVICES=""` select vLLM's CPU
+   platform. A single-rank gloo group and the model-parallel groups are
+   created inside `set_current_vllm_config` (the first-run failure in #58 was
+   `initialize_model_parallel` called outside that context).
+2. The model is built through vLLM's own loader, `initialize_model(vllm_config)`,
+   under `torch.device("meta")` with bf16 as the default dtype. The config is
+   `ModelConfig(dtype="bfloat16", enforce_eager=True)` with
+   `LoadConfig(load_format="dummy")`. `CompilationConfig(custom_ops=["none"])`
+   puts every `CustomOp` on its pure-PyTorch `forward_native`. MLA models get
+   the reference `CPU_MLA` backend, because `AMX_MLA` would pack weights with
+   native CPU kernels that the CUDA wheel does not ship. For each
+   `MLAAttention`, `process_weights_after_loading()` derives the absorbed
+   `W_UK_T` / `W_UV` from `kv_b_proj`, as vLLM's loader does.
+3. The kernels that cannot run offline are replaced at vLLM's own kernel
+   boundary by `roofsim_capture` stubs:
+   * `Attention.forward` -> `roofsim_capture::attention` with a
+     `[B, S_ctx, kv_heads*head_dim]` K and V cache.
+   * `MLAAttention.forward` keeps vLLM's MLA math. Prefill decompresses
+     through `kv_b_proj` and runs `mha`. Decode runs the absorbed path:
+     `_prepare_mqa_query` (BMM with `W_UK_T`), the `mla` kernel stub, then
+     `_v_up_proj` (BMM with `W_UV`). The cache is the latent
+     `[B, S_ctx, kv_lora_rank + rope]` in both phases.
+   * MoE: `router.select_experts` -> `roofsim_capture::moe_router`, and
+     `routed_experts.forward_modular` -> `roofsim_capture::moe_experts` over
+     the stacked `w13` / `w2` weights. The gate GEMM, shared experts,
+     routed scaling and the final reduction stay vLLM code.
+   * The CPU GEMM dispatcher `layer.cpu_linear` is set to
+     `torch.nn.functional.linear`, which is vLLM's own CPU fallback.
+4. During capture, `vllm.ir.enable_torch_wrap(False)` makes vLLM IR ops
+   (`rms_norm`, `fused_add_rms_norm`) dispatch to their native implementation,
+   as vLLM does without Inductor, so module scopes can peel the fused residual
+   add. `tensor.data` reads become a traced `detach()`, because vLLM layers
+   pass `self.weight.data` to kernels and `torch.export` would otherwise lift
+   the weight as an untraceable fake constant.
+5. VLMs (Gemma3): the vision tower + projector run on `pixel_values`, and the
+   image tokens are prepended to the prompt embeddings in prefill, as in the
+   SGLang harness.
+
 ## Coverage (SGLang 0.5.22, torch 2.14.1, transformers 5.19.0)
 
 All six families capture, lower and simulate. **Unmapped ops: 0 everywhere**,
@@ -70,7 +129,89 @@ Presets: `none`, `vllm_default`, `deepep_unfused`, `sglang_megamoe`.
 Strategies: colocated TP=1, TP=8, EP=8, P-D (TP=2/EP=2 per role). These reuse
 the #33 invariant-matrix builders.
 
-### Capture report (reduced configs)
+## Coverage (vLLM 0.34.0, torch 2.14.0+cu130, transformers 5.22.2)
+
+Run in `roofsim-vllm` on 2026-11-27. All six families capture, lower and
+simulate, and pass every assertion listed below. **Unmapped ops: 0
+everywhere**, so the allow-lists are empty. The manifest is
+`configs/model_suite/vllm.json` (`"verified": true`).
+
+| Family | Structure | vLLM class | Captured | Lowered (4 presets x 4 strategies x 2 chips) | Simulated (prefill + decode, B300 + H200) | Unmapped ops |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `llama_dense_gqa` | dense GQA | `LlamaForCausalLM` | yes | 32/32 per phase | yes | 0 |
+| `qwen2_dense_gqa_tied` | dense GQA, tied embeddings, QKV bias | `Qwen2ForCausalLM` | yes | 32/32 | yes | 0 |
+| `mixtral_sparse_moe` | sparse MoE (top-2 of 8) | `MixtralForCausalLM` | yes | 32/32 | yes | 0 |
+| `qwen3_moe_sparse_moe` | sparse MoE, q/k-norm | `Qwen3MoeForCausalLM` | yes | 32/32 | yes | 0 |
+| `deepseek_v3_mla_moe` | MLA + MoE (dense prefix layer, shared expert, grouped routing) | `DeepseekV3ForCausalLM` | yes | 32/32 | yes | 0 |
+| `gemma3_vlm` | VLM: SigLIP tower + projector + Gemma3 decoder | `Gemma3ForConditionalGeneration` | yes | 32/32 | yes | 0 |
+
+### vLLM capture report (reduced configs)
+
+| Family | Phase | FX | Sim | Fold | Op histogram (layer groups expanded) |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| llama_dense_gqa | prefill / decode | 377 | 15 | 3x | attention 3, gemm 12, norm 7, elementwise 10, activation 3, embedding 1, lm_head 1 |
+| qwen2_dense_gqa_tied | prefill / decode | 380 | 15 | 3x | same as Llama (lm_head reads the tied embedding) |
+| mixtral_sparse_moe | prefill / decode | 389 | 15 | 3x | attention 3, gemm 9, moe_router 3, moe_fused 3, norm 7, elementwise 10, embedding 1, lm_head 1 |
+| qwen3_moe_sparse_moe | prefill / decode | 485 | 17 | 3x | as Mixtral + 6 q/k norms (norm 13) |
+| deepseek_v3_mla_moe | prefill | 685 | 43 | 3x (MoE layers; dense layer 0 unfolded) | attention 4 (`mha`), gemm 27, moe 3+3, norm 17, activation 4, elementwise 27, embedding 1, lm_head 1 |
+| deepseek_v3_mla_moe | decode | 717 | 47 | 3x | attention 4 (`mla`, absorbed), gemm 31 (incl. `W_UK_T`/`W_UV` BMMs), moe 3+3, norm 17, elementwise 31, ... |
+| gemma3_vlm | prefill | 905 | 59 | 2x vision block + 2x (sliding+full) decoder pair | attention 6 (2 vision `mha` via `vllm::torch_sdpa_wrapper` + 4 decoder `gqa`), gemm 26, norm 31, elementwise 27, activation 6, embedding 2, lm_head 1 |
+| gemma3_vlm | decode | 814 | 35 | 2x decoder pair | attention 4, gemm 16, norm 25, elementwise 14, activation 4, embedding 1, lm_head 1 |
+
+Collapsed module scopes: `*RMSNorm` / `LayerNorm`, `SiluAndMul` /
+`GeluAndMul`, `*RotaryEmbedding` and `LogitsProcessor`. *Constants*: the
+rotary `cos_sin_cache`. MLA: vLLM registers `W_UK_T` / `W_UV` as
+**parameters** next to `kv_b_proj`. Prefill reports `W_UK_T` + `W_UV` as
+unread, decode reports `kv_b_proj.weight` as unread (262144 B each), and the
+weight-byte check accounts for both.
+
+### Cross-framework consistency (vLLM vs SGLang, same reduced configs)
+
+`test_cross_framework_consistency` compares each vLLM capture with the
+committed SGLang reference summary (`tests/model_suite/sglang_reference_summary.json`,
+produced in `roofsim-dev` by `run_capture.py` + `cross_framework.py summarize`).
+The SGLang suite asserts that this reference is current. Compared per phase:
+weight bytes read per step; counts of `attention`, GEMMs with weights,
+`moe_router`, `moe_fused`, `lm_head`, `norm` and `embedding`, both in total
+and inside one folded block; and the folded `repeat`s.
+Reproduce by hand with
+`cross_framework.py compare --a tests/model_suite/sglang_reference_summary.json --b <vllm capture dir>`.
+
+| Family | Weight bytes / step | attention / gemm_w / moe / lm_head / norm | Folded `repeat` | Result |
+| :--- | :--- | :--- | :--- | :--- |
+| llama_dense_gqa | 4,394,496 both | 3 / 12 / 0+0 / 1 / 7 both | 3 | identical |
+| qwen2_dense_gqa_tied | 3,872,512 both | 3 / 12 / 0+0 / 1 / 7 both | 3 | identical |
+| mixtral_sparse_moe | 11,484,672 both | 3 / 9 / 3+3 / 1 / 7 both | 3 | identical |
+| qwen3_moe_sparse_moe | 6,766,464 both | 3 / 9 / 3+3 / 1 / 13 both | 3 | identical |
+| deepseek_v3_mla_moe | 8,603,488 both (both phases) | prefill 4 / 27 / 3+3 / 1 / 17, decode 4 / 31 / 3+3 / 1 / 17 both | 3 | identical; parameter bytes differ (below) |
+| gemma3_vlm | prefill 5,753,344, decode 4,989,952 both | prefill 6 / 26 / 0 / 1 / 31, decode 4 / 16 / 0 / 1 / 25 both | prefill 2, 2; decode 2 | identical |
+
+Both runtimes fuse QKV (`qkv_proj`) and gate/up (`gate_up_proj`), so the GEMM
+counts match one for one. The explained differences:
+
+* **Registered parameter bytes, DeepSeek MLA** (vLLM 8,865,632 vs SGLang
+  8,603,488, +262,144 B). vLLM keeps the absorbed `W_UK_T` / `W_UV` as
+  registered parameters next to `kv_b_proj`. SGLang's `w_kc` / `w_vc` are
+  plain tensors (*derived weights* in the capture report). The bytes read per
+  step are identical in both phases. This is reported as a note
+  (`param_notes`), not as a structural difference.
+* **Weightless elementwise ops** are not compared, because they follow each
+  runtime's kernel decomposition:
+  * Gemma3: SGLang's Gemma3 rotary embedding computes cos/sin per step
+    (`inv_freq` matmul, `cos`/`sin`, rotate-half `neg`/`cat`, casts) outside
+    any registered layer class. So it stays op-level: 111 / 97 elementwise
+    plus 2 weightless `matmul` GEMMs. vLLM uses its generic `RotaryEmbedding`
+    with a cached `cos_sin_cache`, collapsed into one `rope` op per attention
+    (27 / 14).
+  * DeepSeek prefill: SGLang assembles K with in-place `copy_` into
+    preallocated buffers (20 `copy_`). vLLM uses `cat` (39 vs 27 elementwise).
+  * DeepSeek decode: vLLM concatenates the absorbed query and the latent key
+    for the MQA kernel (`[ql_nope, q_pe]`, `[kv_c, k_pe]`), which adds 4
+    elementwise ops (31 vs 27).
+  * The SigLIP patch embedding is a `conv2d` in SGLang and a `linear` over
+    unfolded patches in vLLM. Both are one GEMM with the same weight bytes.
+
+### SGLang capture report (reduced configs)
 
 `FX` = FX nodes traced, `Sim` = SimGraph nodes after collapsing and folding,
 `Fold` = layer groups found, as `repeat x`.
@@ -117,7 +258,7 @@ Note: the reduced config must keep the **head ratio class**. With 4 q / 1 kv
 heads the reduced model is `mqa` while 32/8 is `gqa`, a real structural
 difference that the check catches.
 
-### Indicative step times (reduced configs, colocated TP=1, preset `none`)
+### Indicative step times (SGLang captures, reduced configs, colocated TP=1, preset `none`)
 
 These graphs are tiny (hidden 256), so absolute numbers only show that the
 whole pipeline runs. Do not read them as model performance.
@@ -173,15 +314,60 @@ possible).
 
 * `aten`: `conv1d/2d/3d`, `convolution`, `conv_transpose*` -> `gemm` with implicit-GEMM `flops`; `bitwise_not/xor`, `logical_xor`, rounding, `isnan/isinf`, `outer`, avg/max/adaptive pooling, `pixel_(un)shuffle`, `prod/all/any/argmax/argmin/logsumexp` -> `elementwise`. Skipped (no data / layout only): `numpy_T`, `mT`, `mH`, `adjoint`, `randint`, `rand*`, `randperm`, `empty_strided`, `lift`, `resolve_conj/neg`, `*_copy` view variants, `_reshape_alias`, `unfold`. `scaled_dot_product_attention` now records `kv_len` (keys per query) and declares no persistent KV cache.
 * `sglang` module rules (`sglang.srt.layers.*`, generic layer classes only):
-  * `layernorm.{RMSNorm, GemmaRMSNorm, Gemma3RMSNorm, Gemma4RMSNorm, RMSNormWithoutScale, LayerNorm}` -> `norm` (prologue `elementwise`)
+  * `layernorm.*RMSNorm` (glob: any class name ending in `RMSNorm`), `layernorm.RMSNormWithoutScale`, `layernorm.LayerNorm` -> `norm` (prologue `elementwise`)
   * `activation.{SiluAndMul, GeluAndMul, SituAndMul, NewGELU, QuickGELU, ReLU2, XIELU}` -> `activation`
-  * rotary classes in `rotary_embedding.{base, rope_variant, yarn, mrope}` -> `elementwise` (`rope`)
+  * `rotary_embedding.*RotaryEmbedding` (glob: any rotary class in any submodule) -> `elementwise` (`rope`)
   * `moe.topk.TopK` -> `moe_router` (`top_k`, `n_routed_experts`)
   * `moe.fused_moe_triton.layer.FusedMoE` -> `moe_fused` (`n_experts`, `top_k`, routed-only `flops`)
   * `logits_processor.LogitsProcessor` -> `lm_head` (`flops` over projected rows)
 * `roofsim` (new built-in set): `roofsim_capture::attention` -> `attention` (heads, head dims, kind, window; MLA latent width).
 
+### Generic changes for vLLM (Issue #58)
+
+No model-family or attention-backend names appear in `src/` rule patterns:
+variant layer classes (e.g. a model-specific RMSNorm or rotary variant) are
+matched by class-name suffix globs, and a test rejects family names anywhere in
+a rule pattern, class name included. Model-specific activations whose class
+name carries a family / vendor name (vLLM `SwigluOAIAndMul`) are deliberately
+not mapped; a model using one fails the 0-unmapped-ops check instead of
+silently passing. Every rule lives in
+`src/roofsim/frontends/_builtin_rules.py`, in the same structure as the
+SGLang rules: `_vllm_module_rules` next to `_sglang_module_rules`, and the
+`roofsim` stub rules in `roofsim_rules`. #57 will move this rule data to JSON.
+
+1. **`vllm` module rules** (`vllm.model_executor.layers.*`, generic layer
+   classes only):
+   * `layernorm.*RMSNorm` (glob) and `layernorm.LayerNorm` -> `norm` (prologue `elementwise`)
+   * `activation.{SiluAndMul, MulAndSilu, GeluAndMul, SituAndMul, FatreluAndMul, GELU, GELUTanh, NewGELU, FastGELU, QuickGELU, ReLUSquaredActivation, XIELU}` -> `activation`
+   * `rotary_embedding.*RotaryEmbedding` (glob) -> `elementwise` (`rope`)
+   * `logits_processor.LogitsProcessor` -> `lm_head`
+2. **vLLM ViT attention wrappers**: one glob `vllm::*_wrapper` (vLLM 0.34.0
+   registers one `<backend>_wrapper` op per ViT attention backend, e.g.
+   `torch_sdpa_wrapper`) -> `attention`. A new extractor (`_bshd_attention_attrs`) reads the
+   token-major `[batch, seq, heads, head_dim]` layout: heads, head dim, kind,
+   `kv_len` and no persistent KV cache. Before this, the glob
+   `vllm::*attention*` did not match these names, so they were unmapped.
+3. **MoE capture stubs** in `capture_ops`: `roofsim_capture::moe_router`
+   `(router_logits, correction_bias?, top_k) -> (topk_weights, topk_ids)` and
+   `roofsim_capture::moe_experts` `(hidden, topk_weights, topk_ids, w13, w2, w13_bias?, w2_bias?)`.
+   They map to `moe_router` / `moe_fused` through the existing
+   `_router_attrs` / `_experts_attrs` extractors. They let any runtime whose
+   routing / expert kernels sit behind a non-module API declare
+   `top_k`, `n_experts`, routed-only FLOPs and the expert weights.
+4. **Layer folding alignment** (`layer_folding.py`). Among verified
+   candidates with the same period and repeat, the alignment carrying the
+   fewest values between copies wins, then the earliest start. Before this,
+   the earliest start always won. In vLLM's SigLIP the in-place
+   position-embedding add before the first layer is structurally equal to a
+   residual add, so the ViT block started one op early. The template then
+   held the pre-stack add instead of the last layer's residual, and TP
+   inserted 11 instead of 12 all-reduces in Gemma3 prefill. SGLang captures
+   are unchanged (the committed reference summary is identical before and
+   after).
+
 ## Not supported yet
+
+### SGLang
 
 | Family / feature | Reason |
 | :--- | :--- |
@@ -190,8 +376,19 @@ possible).
 | DeepSeek on SGLang's CPU path without yarn rope scaling | SGLang's CPU `get_rope_cpu` only accepts `deepseek_yarn`. Real V2/V3 checkpoints carry yarn, so the reduced config keeps it. |
 | Shared-expert fusion (DeepSeek, `num_fused_shared_experts > 0`) | Not exercised: SGLang disables it on the CPU path, so the shared expert is a separate dense MLP in the captured graph. |
 | Quantized checkpoints (FP8 / FP4 / AWQ / GPTQ) | Not attempted: all reduced configs are bf16. Quantized linear methods call CUDA-only kernels. |
-| **vLLM (Phase B)** | **Not installed** in the local test environment (`roofsim-dev`, see README "Local test environment"). The manifest (`configs/model_suite/vllm.json`, `"verified": false`) and an import-gated harness exist, but the harness has **never run**. An isolated environment is needed (Agent A decision). |
 | Online hook (`make_roofsim_compile_backend` in a live SGLang server) | **Not attempted.** It needs a servable model with real weights; downloading weights is out of scope for this issue. |
+
+### vLLM 0.34.0
+
+| Family / feature | Reason |
+| :--- | :--- |
+| Quantized checkpoints (FP8 / FP4 / AWQ / GPTQ) | Not attempted: all reduced configs are bf16. vLLM's quantized linear / MoE methods call native kernels (CUDA, or `_C` CPU kernels that the CUDA wheel does not ship). |
+| Monolithic MoE kernels (`quant_method.is_monolithic`) | Not exercised. The harness stubs the modular path (`router.select_experts` + `routed_experts.forward_modular`) and raises `NotImplementedError` for a monolithic quant method rather than capturing it wrongly. Unquantized MoE on the CPU platform is modular. |
+| `AMX_MLA` and CUDA MLA backends | The harness forces the reference `CPU_MLA` backend. `AMX_MLA` packs `kv_b_proj` with native CPU kernels at load time, and the CUDA backends need a GPU. The captured MLA math (prefill decompression, decode absorption) is backend-independent. |
+| Sparse MLA / indexer (DeepSeek-V3.2 style) | Not in the manifest. The CPU platform rejects sparse MLA (`use_sparse`). |
+| Qwen2-VL / Qwen2.5-VL vision tower | Not attempted on vLLM. Same data-dependent `grid_thw` / `cu_seqlens` (`Tensor.tolist()`) issue as on SGLang. |
+| Fused shared experts, DP / EP all-to-all kernels | Not exercised: single rank, CPU platform, TP=1, so the DeepSeek shared expert is a separate dense MLP (as on SGLang). Deployment-level collectives are inserted by RoofSim's passes, not captured. |
+| Online hook (`make_roofsim_compile_backend` in a live vLLM server) | **Not attempted.** It needs real weights and a GPU, and all GPUs on the host are occupied. |
 
 ## Known issues found by the suite
 

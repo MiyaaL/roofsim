@@ -94,10 +94,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     (_RULES, "marlin"): "#57",
     (_RULES, "machete"): "#57",
     (_RULES, "triton"): "#57",
-    (_RULES, "deepseek"): "#57",
-    (_RULES, "gemma"): "#57",
-    (_RULES, "llama"): "#57",
-    (_RULES, "phi3"): "#57",
     # framework="sglang" default and the _SOURCE_FRONTENDS table.
     (_HOOK, "vllm"): "#57",
     (_HOOK, "sglang"): "#57",

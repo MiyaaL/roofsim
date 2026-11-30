@@ -12,8 +12,9 @@ base ``aten::<name>`` spelling.
 ``module::<python.module>.<Class>`` rules name runtime layer classes; FX
 capture collapses every call of such a layer into one canonical node (see
 :mod:`roofsim.frontends.module_scopes`).  They were derived from offline
-captures of real SGLang 0.5.22 models (``tests/model_suite``) and only name
-*generic* layer classes shared by many models -- never a model family.
+captures of real SGLang 0.5.22 and vLLM 0.34.0 models (``tests/model_suite``)
+and only name *generic* layer classes shared by many models -- never a model
+family.
 """
 
 from __future__ import annotations
@@ -72,6 +73,31 @@ def _attention_attrs(ctx: Any) -> dict[str, Any]:
     kwargs = getattr(ctx, "kwargs", {}) or {}
     if isinstance(kwargs.get("is_causal"), bool):
         attrs["is_causal"] = kwargs["is_causal"]
+    return attrs
+
+
+def _bshd_attention_attrs(ctx: Any) -> dict[str, Any]:
+    """Encoder (ViT) attention over ``[batch, seq, heads, head_dim]`` q / k / v.
+
+    Same attributes as :func:`_attention_attrs` but for the token-major layout
+    of runtime ViT wrappers: heads are axis -2 and the keys per query are the
+    key's seq axis (-3).  In-step only, so no persistent KV cache.
+    """
+    attrs: dict[str, Any] = {}
+    positional = [t for t in getattr(ctx, "arg_tensors", [])[:3] if t is not None]
+    q, k = (positional[0], positional[1]) if len(positional) == 3 else (None, None)
+    if q is not None and len(q.shape) == 4 and len(k.shape) == 4:
+        q_heads, kv_heads, head_dim = _int_dim(q.shape, -2), _int_dim(k.shape, -2), _int_dim(q.shape, -1)
+        for key, value in (("num_q_heads", q_heads), ("num_kv_heads", kv_heads), ("head_dim", head_dim)):
+            if value is not None:
+                attrs[key] = value
+        if q_heads is not None and kv_heads is not None:
+            attrs["attention_kind"] = "mha" if kv_heads == q_heads else "mqa" if kv_heads == 1 else "gqa"
+        kv_len = k.shape[-3]
+        if isinstance(kv_len, (int, str)) and not isinstance(kv_len, bool):
+            attrs["kv_len"] = kv_len
+    attrs["kv_cache_inputs"] = []
+    attrs["is_causal"] = False
     return attrs
 
 
@@ -388,6 +414,10 @@ def vllm_rules() -> list[OpMappingRule]:
                         collective_kind="all_gather")
         rules += _rules(["reduce_scatter"], OpType.COLLECTIVE, fw, namespace=ns,
                         collective_kind="reduce_scatter")
+    # Encoder (ViT) attention wrapper ops (one per attention backend, all named
+    # ``<backend>_wrapper``): [batch, seq, heads, dim], no KV cache.
+    rules.append(OpMappingRule("vllm::*_wrapper", OpType.ATTENTION, fw, match="glob",
+                               attribute_extractor=_bshd_attention_attrs))
     rules += [
         OpMappingRule("vllm::*_mm", OpType.GEMM, fw, match="glob"),
         OpMappingRule("vllm::*gemm*", OpType.GEMM, fw, match="glob"),
@@ -395,6 +425,38 @@ def vllm_rules() -> list[OpMappingRule]:
         OpMappingRule("vllm::*all_reduce*", OpType.COLLECTIVE, fw, match="glob",
                       default_attributes={"collective_kind": "all_reduce"}),
         OpMappingRule("vllm::*moe*", OpType.MOE_FUSED, fw, match="glob"),
+    ]
+    rules += _vllm_module_rules(fw)
+    return rules
+
+
+def _vllm_module_rules(fw: str) -> list[OpMappingRule]:
+    """Generic vLLM layer classes (``vllm.model_executor.layers.*``) collapsed into one canonical op each.
+
+    Same contract as :func:`_sglang_module_rules`: norms peel the fused
+    residual add off as an ``elementwise`` prologue.  Variant families of a
+    layer kind are matched by class-name suffix, never by variant name.
+    """
+    L = "vllm.model_executor.layers"
+    rules = [
+        _module_rule(f"{L}.layernorm.*RMSNorm", OpType.NORM, fw, match="glob",
+                     prologue_op=OpType.ELEMENTWISE, norm_kind="rmsnorm"),
+        _module_rule(f"{L}.layernorm.LayerNorm", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE,
+                     norm_kind="layernorm"),
+        _module_rule(f"{L}.rotary_embedding.*RotaryEmbedding", OpType.ELEMENTWISE, fw, match="glob",
+                     elementwise_kind="rope"),
+    ]
+    rules += [
+        _module_rule(f"{L}.activation.{cls}", OpType.ACTIVATION, fw, activation_kind=kind)
+        for cls, kind in (
+            ("SiluAndMul", "silu_and_mul"), ("MulAndSilu", "mul_and_silu"), ("GeluAndMul", "gelu_and_mul"),
+            ("SituAndMul", "situ_and_mul"), ("FatreluAndMul", "fatrelu_and_mul"),
+            ("GELU", "gelu"), ("GELUTanh", "gelu_tanh"), ("NewGELU", "gelu"), ("FastGELU", "gelu_fast"),
+            ("QuickGELU", "quick_gelu"), ("ReLUSquaredActivation", "relu2"), ("XIELU", "xielu"),
+        )
+    ]
+    rules += [
+        _module_rule(f"{L}.logits_processor.LogitsProcessor", OpType.LM_HEAD, fw, extractor=_lm_head_attrs),
     ]
     return rules
 
@@ -452,12 +514,14 @@ def _module_rule(
     *,
     prologue_op: OpType | None = None,
     extractor: Callable[[Any], dict[str, Any]] | None = None,
+    match: str = "exact",
     **default_attributes: Any,
 ) -> OpMappingRule:
     return OpMappingRule(
         target_pattern=f"module::{qualname}",
         canonical_op=op,
         framework=framework,
+        match=match,
         attribute_extractor=extractor,
         default_attributes=dict(default_attributes),
         prologue_op=prologue_op,
@@ -473,27 +537,20 @@ def _sglang_module_rules(fw: str) -> list[OpMappingRule]:
     """
     L = "sglang.srt.layers"
     rules = [
-        _module_rule(f"{L}.layernorm.{cls}", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE, norm_kind=kind)
-        for cls, kind in (
-            ("RMSNorm", "rmsnorm"), ("GemmaRMSNorm", "rmsnorm"), ("Gemma3RMSNorm", "rmsnorm"),
-            ("Gemma4RMSNorm", "rmsnorm"), ("RMSNormWithoutScale", "rmsnorm"), ("LayerNorm", "layernorm"),
-        )
+        _module_rule(f"{L}.layernorm.*RMSNorm", OpType.NORM, fw, match="glob",
+                     prologue_op=OpType.ELEMENTWISE, norm_kind="rmsnorm"),
+        _module_rule(f"{L}.layernorm.RMSNormWithoutScale", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE,
+                     norm_kind="rmsnorm"),
+        _module_rule(f"{L}.layernorm.LayerNorm", OpType.NORM, fw, prologue_op=OpType.ELEMENTWISE,
+                     norm_kind="layernorm"),
+        _module_rule(f"{L}.rotary_embedding.*RotaryEmbedding", OpType.ELEMENTWISE, fw, match="glob",
+                     elementwise_kind="rope"),
     ]
     rules += [
         _module_rule(f"{L}.activation.{cls}", OpType.ACTIVATION, fw, activation_kind=kind)
         for cls, kind in (
             ("SiluAndMul", "silu_and_mul"), ("GeluAndMul", "gelu_and_mul"), ("SituAndMul", "situ_and_mul"),
             ("NewGELU", "gelu"), ("QuickGELU", "quick_gelu"), ("ReLU2", "relu2"), ("XIELU", "xielu"),
-        )
-    ]
-    rules += [
-        _module_rule(f"{L}.rotary_embedding.{mod}.{cls}", OpType.ELEMENTWISE, fw, elementwise_kind="rope")
-        for mod, cls in (
-            ("base", "RotaryEmbedding"), ("base", "LinearScalingRotaryEmbedding"),
-            ("rope_variant", "DeepseekScalingRotaryEmbedding"), ("rope_variant", "Llama3RotaryEmbedding"),
-            ("rope_variant", "DynamicNTKScalingRotaryEmbedding"), ("rope_variant", "DynamicNTKAlphaRotaryEmbedding"),
-            ("rope_variant", "Phi3LongRoPEScaledRotaryEmbedding"), ("yarn", "YaRNScalingRotaryEmbedding"),
-            ("mrope", "MRotaryEmbedding"), ("mrope", "YaRNScalingMRotaryEmbedding"),
         )
     ]
     rules += [
@@ -513,6 +570,8 @@ def roofsim_rules() -> list[OpMappingRule]:
     return [
         OpMappingRule("roofsim_capture::attention", OpType.ATTENTION, fw,
                       attribute_extractor=_capture_attention_attrs),
+        OpMappingRule("roofsim_capture::moe_router", OpType.MOE_ROUTER, fw, attribute_extractor=_router_attrs),
+        OpMappingRule("roofsim_capture::moe_experts", OpType.MOE_FUSED, fw, attribute_extractor=_experts_attrs),
     ]
 
 

@@ -13,9 +13,20 @@ backend with :func:`attention`, a ``torch.library`` custom op with a fake
   the K cache, as in MLA's latent cache);
 * head counts, head dims, ``attention_kind`` and ``window_size`` as literals.
 
-The op is mapped by the built-in ``roofsim`` rule set
-(:mod:`roofsim.frontends._builtin_rules`) to a canonical ``attention`` node.
-It is never executed for real: calling it outside a fake / meta trace raises.
+Runtimes whose MoE routing / expert kernels sit behind a non-module API
+(native top-k kernels, fused expert kernels) use :func:`moe_router` and
+:func:`moe_experts` the same way:
+
+* ``moe_router(router_logits, correction_bias, top_k)`` -> ``(topk_weights
+  float32 [tokens, top_k], topk_ids int32 [tokens, top_k])``; the optional
+  ``correction_bias`` is the routing bias parameter (it becomes a weight);
+* ``moe_experts(hidden, topk_weights, topk_ids, w13, w2, w13_bias, w2_bias)``
+  -> ``[tokens, hidden]`` over stacked ``[experts, out, in]`` expert weights.
+
+The ops are mapped by the built-in ``roofsim`` rule set
+(:mod:`roofsim.frontends._builtin_rules`) to canonical ``attention`` /
+``moe_router`` / ``moe_fused`` nodes.  They are never executed for real:
+calling them outside a fake / meta trace raises.
 
 Importing this module does not import PyTorch; call :func:`register` first.
 """
@@ -26,6 +37,8 @@ from typing import Any
 
 NAMESPACE = "roofsim_capture"
 ATTENTION_OP = f"{NAMESPACE}::attention"
+MOE_ROUTER_OP = f"{NAMESPACE}::moe_router"
+MOE_EXPERTS_OP = f"{NAMESPACE}::moe_experts"
 ATTENTION_KINDS = ("mha", "gqa", "mqa", "mla", "sparse")
 
 #: Explicit schema (this module uses postponed annotations, so it cannot be inferred).
@@ -35,7 +48,20 @@ ATTENTION_SCHEMA = (
     "str attention_kind, int window_size) -> Tensor"
 )
 
+MOE_ROUTER_SCHEMA = "(Tensor router_logits, Tensor? correction_bias, int top_k) -> (Tensor, Tensor)"
+MOE_EXPERTS_SCHEMA = (
+    "(Tensor hidden_states, Tensor topk_weights, Tensor topk_ids, Tensor w13, Tensor w2, "
+    "Tensor? w13_bias, Tensor? w2_bias) -> Tensor"
+)
+
 _REGISTERED: dict[str, Any] = {}
+
+
+def _stub(name: str) -> Any:
+    def run(*args: Any) -> Any:
+        raise RuntimeError(f"{NAMESPACE}::{name} is a capture stub and only runs under fake / meta tensors")
+
+    return run
 
 
 def register() -> Any:
@@ -63,6 +89,38 @@ def register() -> Any:
 
     _REGISTERED["attention"] = op
     return op
+
+
+def register_moe() -> tuple[Any, Any]:
+    """Register the ``roofsim_capture`` MoE stub ops (idempotent); returns ``(router, experts)``."""
+    if "moe_router" in _REGISTERED:
+        return _REGISTERED["moe_router"], _REGISTERED["moe_experts"]
+    from roofsim.frontends.fx_capture import require_torch
+
+    torch = require_torch()
+    ns = getattr(torch.ops, NAMESPACE, None)
+    existing = (getattr(ns, "moe_router", None), getattr(ns, "moe_experts", None))
+    if None not in existing:
+        _REGISTERED["moe_router"], _REGISTERED["moe_experts"] = existing
+        return existing
+
+    router = torch.library.custom_op(MOE_ROUTER_OP, mutates_args=(), schema=MOE_ROUTER_SCHEMA)(_stub("moe_router"))
+
+    @router.register_fake
+    def _(router_logits, correction_bias, top_k):
+        tokens = router_logits.shape[0]
+        return (router_logits.new_empty(tokens, top_k, dtype=torch.float32),
+                router_logits.new_empty(tokens, top_k, dtype=torch.int32))
+
+    experts = torch.library.custom_op(MOE_EXPERTS_OP, mutates_args=(), schema=MOE_EXPERTS_SCHEMA)(
+        _stub("moe_experts"))
+
+    @experts.register_fake
+    def _(hidden_states, topk_weights, topk_ids, w13, w2, w13_bias, w2_bias):
+        return hidden_states.new_empty(hidden_states.shape[0], w2.shape[1])
+
+    _REGISTERED["moe_router"], _REGISTERED["moe_experts"] = router, experts
+    return router, experts
 
 
 def attention(
@@ -107,6 +165,32 @@ def attention(
     )
 
 
+def moe_router(router_logits: Any, *, top_k: int, correction_bias: Any = None) -> tuple[Any, Any]:
+    """Call the router stub: ``(topk_weights, topk_ids)`` of shape ``[tokens, top_k]``."""
+    if int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k!r}")
+    router, _ = register_moe()
+    return router(router_logits.reshape(-1, router_logits.shape[-1]), correction_bias, int(top_k))
+
+
+def moe_experts(
+    hidden_states: Any,
+    topk_weights: Any,
+    topk_ids: Any,
+    w13: Any,
+    w2: Any,
+    *,
+    w13_bias: Any = None,
+    w2_bias: Any = None,
+) -> Any:
+    """Call the experts stub over stacked ``[experts, out, in]`` weights; returns ``[tokens, w2 out]``."""
+    if len(w13.shape) != 3 or len(w2.shape) != 3:
+        raise ValueError("moe_experts expects stacked [experts, out, in] w13 / w2 weights")
+    _, experts = register_moe()
+    return experts(hidden_states.reshape(-1, hidden_states.shape[-1]), topk_weights, topk_ids, w13, w2,
+                   w13_bias, w2_bias)
+
+
 def classify_attention(num_q_heads: int, num_kv_heads: int, head_dim: int, v_head_dim: int) -> str:
     """Attention kind from head geometry (MLA: one shared latent head, V a prefix of K)."""
     if num_kv_heads == 1 and v_head_dim < head_dim and num_q_heads > 1:
@@ -121,8 +205,13 @@ def classify_attention(num_q_heads: int, num_kv_heads: int, head_dim: int, v_hea
 __all__ = [
     "ATTENTION_KINDS",
     "ATTENTION_OP",
+    "MOE_EXPERTS_OP",
+    "MOE_ROUTER_OP",
     "NAMESPACE",
     "attention",
     "classify_attention",
+    "moe_experts",
+    "moe_router",
     "register",
+    "register_moe",
 ]

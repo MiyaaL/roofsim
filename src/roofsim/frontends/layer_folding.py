@@ -16,6 +16,13 @@ only if the copies also share the same *edge topology*:
   copy ``0`` also consumes (e.g. rotary tables computed once up-front);
 * only the last copy may feed nodes after the run.
 
+Among verified candidates of equal period and repeat, the alignment carrying
+the fewest values from one copy to the next wins (the narrowest layer
+interface, e.g. just the residual stream), then the earliest start.  This keeps
+a node that merely *looks like* the block's last op (an in-place
+position-embedding add before the first layer, structurally equal to the
+residual add) out of the template's first copy.
+
 These rules guarantee that :meth:`SimGraph.expand_layer_groups` of the folded
 graph reproduces the original op-type multiset and weight bytes.
 """
@@ -103,11 +110,16 @@ class _FoldContext:
 
     # ---------------------------------------------------------- verification
     def verify(self, cand: FoldCandidate) -> bool:
+        return self.carried(cand) is not None
+
+    def carried(self, cand: FoldCandidate) -> int | None:
+        """Number of values copy ``c`` reads from copy ``c - 1``, or ``None`` if ``cand`` is invalid."""
         s, p, r = cand.start, cand.period, cand.repeat
         end = s + p * r
         ext_ref: set[int] | None = None
         ext0: set[int] = set()
         pattern_ref: list[tuple[frozenset[int], frozenset[int]]] | None = None
+        internal_ref: list[frozenset[int]] = []
         for c in range(r):
             base = s + c * p
             ext_c: set[int] = set()
@@ -124,7 +136,7 @@ class _FoldContext:
                     elif q < s or q < 0:
                         (ext0 if c == 0 else ext_c).add(q)
                     else:
-                        return False  # consumes an older copy or a later node
+                        return None  # consumes an older copy or a later node
                 for q in self.succs[k]:
                     if base <= q < base + p:
                         continue
@@ -132,25 +144,44 @@ class _FoldContext:
                         continue
                     if c == r - 1 and q >= end:
                         continue
-                    return False
+                    return None
                 pattern.append((frozenset(internal), frozenset(prev)))
             if c == 0:
                 internal_ref = [x[0] for x in pattern]
                 continue
             if [x[0] for x in pattern] != internal_ref:
-                return False
+                return None
             if pattern_ref is None:
                 pattern_ref, ext_ref = pattern, ext_c
             elif pattern != pattern_ref or ext_c != ext_ref:
-                return False
-        return ext_ref is None or ext_ref <= ext0
+                return None
+        if ext_ref is not None and not ext_ref <= ext0:
+            return None
+        return len(set().union(*(prev for _, prev in pattern_ref))) if pattern_ref else 0
+
+    def _first_valid(self, cand: FoldCandidate, min_repeat: int) -> tuple[FoldCandidate, int] | None:
+        for repeat in range(cand.repeat, min_repeat - 1, -1):
+            trial = FoldCandidate(cand.start, cand.period, repeat)
+            carried = self.carried(trial)
+            if carried is not None:
+                return trial, carried
+        return None
 
     def find(self, lo: int, hi: int, min_period: int, min_repeat: int) -> FoldCandidate | None:
-        for cand in self.candidates(lo, hi, min_period, min_repeat):
-            for repeat in range(cand.repeat, min_repeat - 1, -1):
-                trial = FoldCandidate(cand.start, cand.period, repeat)
-                if self.verify(trial):
-                    return trial
+        cands = self.candidates(lo, hi, min_period, min_repeat)
+        for i, cand in enumerate(cands):
+            hit = self._first_valid(cand, min_repeat)
+            if hit is None:
+                continue
+            best, best_carried = hit
+            # Other alignments of the same block size: keep the narrowest interface.
+            for other in cands[i + 1:]:
+                if (other.coverage, other.period) != (cand.coverage, cand.period):
+                    break
+                alt = self._first_valid(other, min_repeat)
+                if alt is not None and alt[0].repeat == best.repeat and alt[1] < best_carried:
+                    best, best_carried = alt
+            return best
         return None
 
 
