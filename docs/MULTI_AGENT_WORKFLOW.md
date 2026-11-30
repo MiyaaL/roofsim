@@ -75,6 +75,33 @@ python3 scripts/agent_runner.py run agent_d --issue 8 -p --receipt \
   secrets redacted) and stores the full Claude Code transcript strictly under `--log-dir`
   (default `/tmp/roofsim-agent-logs`).
 
+### Run Timeouts (`--timeout`) & Done-Grace Termination
+
+- `--timeout SECONDS` caps each agent run (default `runtime.agent_timeout_s` in
+  `configs/agents/agents.default.json`, 5400 s = 90 min; `0` = unlimited). On expiry the agent's
+  whole process group (Claude Code + its tool subprocesses) gets SIGTERM, then SIGKILL; the receipt
+  says `"status": "timeout"` and the exit code is 124.
+- Headless `--issue` runs also watch the Issue: once it moves into the agent's target status
+  (`ready-for-review`/`verified` for dev, `verified`/`changes-requested` for the verifier) the
+  agent gets `--done-grace` seconds (default `runtime.done_grace_s`, 120 s) to exit on its own,
+  then it is terminated and the run counts as successful (`"termination": "done-grace"`).
+
+### CI Gate (`status:verified` ⇒ green CI)
+
+CI (`.github/workflows/ci.yml`) runs on pushes to `main`, `feat/**`, `fix/**`, `test/**`,
+`chore/**` and on PRs to `main`; a per-SHA `concurrency` group lets the PR run cancel the
+duplicate push run for the same commit.
+
+```bash
+# Agent D: opens the PR, then sets status:verified ONLY if every run for the head SHA is
+# completed/success (polls up to 30 min). Exit 0 = verified, 3 = CI pending, 1 = CI failed.
+python3 scripts/gh_ops.py open-pr --issue 12 --head fix/issue-12-x --title "..." --body-file pr.md --wait-ci 1800
+# Re-check later (PR already open):
+python3 scripts/gh_ops.py mark-verified --issue 12 --head fix/issue-12-x --wait-ci 1800
+# Agent A / B: post-merge check of the main run for a merge commit
+python3 scripts/gh_ops.py main-ci --sha <merge-sha> --wait
+```
+
 ---
 
 ## 1.6 Deterministic Wave Orchestration (`scripts/wave_runner.py`)
@@ -100,7 +127,10 @@ Per Issue, `wave_runner.py`:
    comments) until `--max-bounces` (default 2). On exhaustion or a fatal error it adds the
    `needs:manager-arbitration` label via `gh_ops` and halts that Issue cleanly.
 4. On `status:verified`, records the PR URL / changed files and flags `high_risk` when
-   `schemas/*.schema.json` or `docs/ARCHITECTURE.md` are touched.
+   `schemas/*.schema.json` or `docs/ARCHITECTURE.md` are touched. It re-checks the head SHA's CI
+   (`--ci-wait SECONDS` to poll) and reports `ci-pending` / `ci-failed` instead of `verified`
+   unless every run is `completed/success`. An agent run that hits `--agent-timeout`
+   (receipt `status: timeout`) escalates with `needs:manager-arbitration`.
 5. Prints one Wave Summary table for Agent A:
    `issue | agent | branch | bounces | status | high_risk | pr_url | log_path`.
 

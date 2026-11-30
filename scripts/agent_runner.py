@@ -22,8 +22,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +39,29 @@ LOCAL_CONFIG_ENV = "ROOFSIM_AGENTS_LOCAL_CONFIG"
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SECRET_KEY_HINTS = ("token", "key", "secret", "password", "auth")
 DEFAULT_LOG_DIR = "/tmp/roofsim-agent-logs"
+
+#: Fallbacks when ``runtime.agent_timeout_s`` / ``runtime.done_grace_s`` /
+#: ``runtime.status_poll_s`` are absent from the config (Issue #70).
+DEFAULT_AGENT_TIMEOUT_S = 5400.0
+DEFAULT_DONE_GRACE_S = 120.0
+DEFAULT_STATUS_POLL_S = 60.0
+#: Seconds between SIGTERM and SIGKILL when tearing down an agent's process group.
+KILL_GRACE_S = 10.0
+#: Exit code reported when the wall-clock limit fires (same as coreutils ``timeout``).
+TIMEOUT_EXIT_CODE = 124
+
+#: Receipt statuses for a forced termination.
+TIMEOUT_STATUS = "timeout"
+OUTCOME_EXITED = "exited"
+OUTCOME_TIMEOUT = "timeout"
+OUTCOME_DONE_GRACE = "done-grace"
+
+#: Issue status labels that mean "this agent's work is done" per role.
+DONE_STATUSES_BY_ROLE = {
+    "dev": ("status:ready-for-review", "status:verified"),
+    "qa": ("status:ready-for-review", "status:verified"),
+    "verifier": ("status:verified", "status:changes-requested"),
+}
 
 #: Top-level keys of the compact receipt emitted by ``--receipt``.
 RECEIPT_FIELDS = (
@@ -267,9 +294,13 @@ def hydrate_issue_task(
             f"(`{ruff_cmd} check src tests scripts`), schema/config validation, and architecture audit.\n"
             "4. If defects remain, reject with a concrete checklist:\n"
             f"   python3 scripts/gh_ops.py request-changes --issue {issue_num} --reason-file <file>\n"
-            "5. If everything passes (ruff MUST report 0 errors), open the linked PR and mark verified:\n"
+            "5. If everything passes (ruff MUST report 0 errors), open the linked PR; it is marked "
+            "status:verified ONLY once every CI run for the head SHA is completed/success:\n"
             f"   python3 scripts/gh_ops.py open-pr --issue {issue_num} --head <branch> --base main "
-            f"--title \"... (#{issue_num})\" --body-file <file>\n"
+            f"--title \"... (#{issue_num})\" --body-file <file> --wait-ci 1800\n"
+            "   If CI is still pending when the wait ends, re-check later with\n"
+            f"   python3 scripts/gh_ops.py mark-verified --issue {issue_num} --head <branch> --wait-ci 1800\n"
+            "   If CI failed, do NOT mark verified: request changes instead.\n"
             f"The PR body MUST include `Closes #{issue_num}` plus exact command outputs."
         )
 
@@ -458,6 +489,229 @@ def build_agent_launch_spec(
     return cmd, env, cwd
 
 
+# --------------------------------------------------------------------------- #
+# Supervised launch: wall-clock timeout + "work done but still alive" grace.
+# --------------------------------------------------------------------------- #
+def _kill_process_group(proc: Any, sig: int, *, own_group: bool = True) -> None:
+    """Signal the agent's whole process group (``own_group``), else just the process.
+
+    Headless runs are started with ``start_new_session=True``, so the group id is
+    the agent's pid and ``killpg`` also reaches its tool subprocesses even after
+    the leader itself has exited.
+    """
+    if own_group and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        return
+    try:
+        if proc.poll() is None:
+            proc.send_signal(sig)
+    except Exception:
+        pass
+
+
+def terminate_process_tree(
+    proc: Any,
+    *,
+    kill_grace_s: float = KILL_GRACE_S,
+    killer: Callable[[Any, int], None] = _kill_process_group,
+) -> None:
+    """SIGTERM the process group, then SIGKILL whatever is left after ``kill_grace_s``."""
+    killer(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=max(0.0, kill_grace_s))
+        # The leader is gone; still reap stragglers that ignored SIGTERM.
+        killer(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    killer(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+    try:
+        proc.wait(timeout=max(1.0, kill_grace_s))
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _drain(stream: Any, sink: list[str]) -> threading.Thread | None:
+    if stream is None:
+        return None
+
+    def _pump() -> None:
+        try:
+            for chunk in iter(lambda: stream.read(8192), ""):
+                sink.append(chunk)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_pump, daemon=True)
+    t.start()
+    return t
+
+
+def supervise_agent(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    capture: bool,
+    stdin: Any = None,
+    timeout_s: float | None = None,
+    done_check: Callable[[], bool] | None = None,
+    done_grace_s: float = DEFAULT_DONE_GRACE_S,
+    poll_s: float = DEFAULT_STATUS_POLL_S,
+    tick_s: float = 1.0,
+    kill_grace_s: float = KILL_GRACE_S,
+    popen: Callable[..., Any] | None = None,
+    killer: Callable[[Any, int], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Run the agent and enforce the wall-clock limit and the done-grace rule.
+
+    - ``timeout_s`` (``None``/``<= 0`` = unlimited): on expiry the agent's
+      process group is terminated -> ``outcome="timeout"``, exit code 124.
+    - ``done_check``: polled every ``poll_s``; once it returns ``True`` (the Issue
+      reached the agent's target status) the agent gets ``done_grace_s`` more
+      seconds to exit on its own, then it is terminated -> ``outcome="done-grace"``
+      (the run counts as successful: the work is done).
+
+    ``popen`` / ``killer`` / ``clock`` / ``sleep`` are injectable for offline tests.
+    """
+    popen = popen or subprocess.Popen
+    kwargs: dict[str, Any] = {"cwd": cwd, "env": env}
+    if capture:
+        kwargs.update({"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True})
+        # A headless agent gets its own session/process group so the whole tree
+        # (claude + tool subprocesses) can be torn down together. Interactive runs
+        # keep the terminal's foreground group (a new session would lose the TTY).
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+    own_group = bool(kwargs.get("start_new_session"))
+    if killer is None:
+        def killer(p: Any, sig: int) -> None:
+            _kill_process_group(p, sig, own_group=own_group)
+    if stdin is not None:
+        kwargs["stdin"] = stdin
+    proc = popen(cmd, **kwargs)
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    readers = [
+        _drain(getattr(proc, "stdout", None), out_chunks) if capture else None,
+        _drain(getattr(proc, "stderr", None), err_chunks) if capture else None,
+    ]
+
+    start = clock()
+    deadline = start + float(timeout_s) if timeout_s and timeout_s > 0 else None
+    next_poll = start + max(0.0, float(poll_s)) if done_check else None
+    done_at: float | None = None
+    outcome = OUTCOME_EXITED
+
+    while proc.poll() is None:
+        now = clock()
+        if deadline is not None and now >= deadline:
+            outcome = OUTCOME_TIMEOUT
+            break
+        if done_at is not None and now >= done_at + max(0.0, float(done_grace_s)):
+            outcome = OUTCOME_DONE_GRACE
+            break
+        if next_poll is not None and done_at is None and now >= next_poll:
+            try:
+                if done_check():
+                    done_at = now
+            except Exception:
+                pass
+            next_poll = now + max(0.1, float(poll_s))
+        sleep(tick_s)
+
+    if outcome != OUTCOME_EXITED:
+        terminate_process_tree(proc, kill_grace_s=kill_grace_s, killer=killer)
+    for t in readers:
+        if t is not None:
+            t.join(timeout=5.0)
+
+    rc = proc.poll()
+    if outcome == OUTCOME_TIMEOUT:
+        rc = TIMEOUT_EXIT_CODE
+    elif outcome == OUTCOME_DONE_GRACE:
+        rc = 0
+    return {
+        "returncode": int(rc if rc is not None else TIMEOUT_EXIT_CODE),
+        "stdout": "".join(out_chunks),
+        "stderr": "".join(err_chunks),
+        "outcome": outcome,
+        "elapsed_s": round(clock() - start, 3),
+    }
+
+
+def resolve_supervision(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, float | None]:
+    """CLI flags override ``runtime.agent_timeout_s`` / ``done_grace_s`` / ``status_poll_s``."""
+    runtime = cfg.get("runtime", {}) or {}
+
+    def pick(flag: str, key: str, fallback: float) -> float:
+        val = getattr(args, flag, None)
+        if val is None:
+            val = runtime.get(key, fallback)
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return fallback
+
+    timeout = pick("timeout", "agent_timeout_s", DEFAULT_AGENT_TIMEOUT_S)
+    return {
+        "timeout_s": timeout if timeout > 0 else None,
+        "done_grace_s": max(0.0, pick("done_grace", "done_grace_s", DEFAULT_DONE_GRACE_S)),
+        "poll_s": max(1.0, pick("status_poll", "status_poll_s", DEFAULT_STATUS_POLL_S)),
+    }
+
+
+def done_statuses_for(agent_id: str, cfg: dict[str, Any]) -> tuple[str, ...]:
+    role = str((cfg.get("agents", {}).get(agent_id) or {}).get("role", "dev"))
+    return DONE_STATUSES_BY_ROLE.get(role, DONE_STATUSES_BY_ROLE["dev"])
+
+
+def make_issue_done_check(
+    issue_num: int,
+    targets: tuple[str, ...] | list[str],
+    client: Any = None,
+) -> Callable[[], bool]:
+    """Return a poller that is ``True`` once the Issue *moves into* one of ``targets``.
+
+    The status at launch is snapshotted: an Issue that already sits in a target
+    status (e.g. a manual re-run) only counts as done after it changes status
+    and lands in a target again, so a fresh run is never killed prematurely.
+    """
+    if client is None:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import gh_ops
+
+        client = gh_ops.GitHubClient(repo=gh_ops.detect_repo_slug(), retries=1)
+
+    def current() -> str:
+        issue = client.get_issue(issue_num) or {}
+        for lb in issue.get("labels", []) or []:
+            name = lb["name"] if isinstance(lb, dict) else str(lb)
+            if name.startswith("status:"):
+                return name
+        return ""
+
+    try:
+        initial = current()
+    except Exception:
+        initial = ""
+    state = {"left_initial": initial not in targets}
+
+    def check() -> bool:
+        status = current()
+        if status != initial:
+            state["left_initial"] = True
+        return state["left_initial"] and status in targets
+
+    return check
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     cfg = load_effective_config(local_path=getattr(args, "local_config", None))
     if args.json:
@@ -580,6 +834,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"[INFO] {exc}", file=sys.stderr)
         return 2
 
+    supervision = resolve_supervision(cfg, args)
+
     if args.dry_run:
         preview = {
             "agent": args.agent,
@@ -595,6 +851,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "receipt": args.receipt,
             "stdin": "DEVNULL" if args.print_mode else "inherit",
             "task_preview": redact_text((task or "")[:160]),
+            "timeout_s": supervision["timeout_s"],
+            "done_grace_s": supervision["done_grace_s"],
         }
         print("[DRY-RUN]", json.dumps(preview, indent=2, ensure_ascii=False))
         return 0
@@ -603,15 +861,42 @@ def _cmd_run(args: argparse.Namespace) -> int:
     capture = bool(args.print_mode or args.receipt)
     # In print mode we must never steal a parent process's piped stdin.
     stdin = subprocess.DEVNULL if args.print_mode else None
-    run_kwargs: dict[str, Any] = {"cwd": cwd, "env": env, "check": False}
-    if capture:
-        run_kwargs.update({"capture_output": True, "text": True, "stdin": stdin})
-    elif stdin is not None:
-        run_kwargs["stdin"] = stdin
+    done_check = None
+    issue_num = getattr(args, "issue", None)
+    if issue_num and capture and supervision["done_grace_s"] is not None:
+        try:
+            done_check = make_issue_done_check(issue_num, done_statuses_for(args.agent, cfg))
+        except Exception as exc:  # no GitHub transport: only the wall-clock limit applies
+            print(f"[WARN] done-status watcher disabled: {exc}", file=sys.stderr)
 
-    proc = subprocess.run(cmd, **run_kwargs)
-    stdout = getattr(proc, "stdout", "") or ""
-    stderr = getattr(proc, "stderr", "") or ""
+    result = supervise_agent(
+        cmd,
+        cwd=cwd,
+        env=env,
+        capture=capture,
+        stdin=stdin,
+        timeout_s=supervision["timeout_s"],
+        done_check=done_check,
+        done_grace_s=float(supervision["done_grace_s"] or 0.0),
+        poll_s=float(supervision["poll_s"] or DEFAULT_STATUS_POLL_S),
+    )
+    stdout = result["stdout"]
+    stderr = result["stderr"]
+    outcome = result["outcome"]
+    if outcome == OUTCOME_TIMEOUT:
+        note = (
+            f"[agent_runner] wall-clock limit of {supervision['timeout_s']:g}s exceeded; "
+            "agent process group terminated."
+        )
+        stderr = f"{stderr}\n{note}" if stderr else note
+        print(note, file=sys.stderr)
+    elif outcome == OUTCOME_DONE_GRACE:
+        note = (
+            f"[agent_runner] Issue reached its target status but the agent was still alive "
+            f"{supervision['done_grace_s']:g}s later; process group terminated."
+        )
+        stderr = f"{stderr}\n{note}" if stderr else note
+        print(note, file=sys.stderr)
     log_path = _write_transcript(log_dir, args.agent, getattr(args, "issue", None), cmd, stdout, stderr)
 
     if args.receipt:
@@ -621,7 +906,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
             cwd=cwd,
             output=f"{stdout}\n{stderr}",
             log_path=log_path,
+            status=TIMEOUT_STATUS if outcome == OUTCOME_TIMEOUT else None,
         )
+        if outcome == OUTCOME_TIMEOUT:
+            receipt["blockers"] = [
+                *receipt["blockers"],
+                f"agent exceeded --timeout {supervision['timeout_s']:g}s and was terminated",
+            ]
+        if outcome != OUTCOME_EXITED:
+            receipt["termination"] = outcome
         print(format_receipt(receipt))
     elif capture:
         # Preserve legacy print-mode streaming while still keeping the transcript on disk.
@@ -630,7 +923,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if stderr:
             sys.stderr.write(stderr)
 
-    return int(proc.returncode)
+    return int(result["returncode"])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -680,6 +973,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--worktree", default=None, help="Isolated git worktree path for execution")
     p_run.add_argument("-p", "--print", dest="print_mode", action="store_true", help="Run Claude Code in non-interactive --print mode")
     p_run.add_argument("--dry-run", action="store_true", help="Preview resolved launch environment without executing")
+    p_run.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Wall-clock limit for the agent run; on expiry its process group is terminated and the "
+            f"receipt says status: timeout (default: runtime.agent_timeout_s, else {DEFAULT_AGENT_TIMEOUT_S:g}; 0 = unlimited)"
+        ),
+    )
+    p_run.add_argument(
+        "--done-grace",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "With --issue in -p/--receipt mode: once the Issue reaches the agent's target status, "
+            f"terminate the agent if it is still alive after SECONDS (default: runtime.done_grace_s, else {DEFAULT_DONE_GRACE_S:g})"
+        ),
+    )
+    p_run.add_argument(
+        "--status-poll",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=f"Issue-status poll interval for --done-grace (default: runtime.status_poll_s, else {DEFAULT_STATUS_POLL_S:g})",
+    )
     p_run.add_argument("--claude-arg", action="append", default=[], help="Extra flag forwarded to claude CLI (repeatable)")
     p_run.set_defaults(func=_cmd_run)
     return p

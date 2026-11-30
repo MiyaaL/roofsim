@@ -16,6 +16,10 @@ Key behaviours
   so Agent C's committed/pushed fix is never reset back to ``origin/main``.
 - Loops dev <-> verifier on ``status:changes-requested`` up to ``--max-bounces``;
   on exhaustion (or a fatal error) it adds ``needs:manager-arbitration`` and stops.
+- Re-checks the head SHA's CI before reporting ``verified``: anything not
+  ``completed/success`` is reported as ``ci-pending`` / ``ci-failed`` instead.
+- An agent run that hits its wall-clock limit (receipt ``status: timeout``)
+  escalates with ``needs:manager-arbitration``.
 - Prints a concise Wave Summary table for Agent A.
 
 The GitHub client and the agent launcher are injectable so the state machine can
@@ -45,6 +49,12 @@ import gh_ops  # noqa: E402  (same-directory sibling script)
 DEFAULT_WORKTREE_BASE = "../.roofsim-worktrees"
 DEFAULT_LOG_DIR = "/tmp/roofsim-agent-logs"
 ESCALATION_LABEL = "needs:manager-arbitration"
+#: Record statuses when Agent D verified but CI on the head SHA is not green (Issue #70).
+CI_PENDING_STATUS = "ci-pending"
+CI_FAILED_STATUS = "ci-failed"
+#: Receipt status agent_runner emits when an agent run hits its wall-clock limit.
+AGENT_TIMEOUT_STATUS = "timeout"
+DEFAULT_CI_WAIT_S = 0.0
 
 HIGH_RISK_PATTERNS = ("schemas/*.schema.json", "docs/ARCHITECTURE.md")
 
@@ -143,8 +153,14 @@ def default_agent_runner(
     branch: str,
     role: str,
     log_dir: str = DEFAULT_LOG_DIR,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
-    """Launch ``agent_runner.py --issue <N> -p --receipt`` and parse its receipt."""
+    """Launch ``agent_runner.py --issue <N> -p --receipt`` and parse its receipt.
+
+    ``timeout_s`` is forwarded as ``--timeout`` (``None`` = agent_runner's config
+    default). agent_runner enforces the limit itself; the outer subprocess gets
+    a safety margin so a wedged runner can never hang the wave forever.
+    """
     cmd = [
         sys.executable,
         str(AGENT_RUNNER),
@@ -159,14 +175,27 @@ def default_agent_runner(
         "--log-dir",
         str(log_dir),
     ]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(REPO_ROOT),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    if timeout_s is not None:
+        cmd.extend(["--timeout", f"{float(timeout_s):g}"])
+    outer = float(timeout_s) + 300.0 if timeout_s and timeout_s > 0 else None
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(REPO_ROOT),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=outer,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "returncode": 124,
+            "stdout": exc.stdout if isinstance(exc.stdout, str) else "",
+            "stderr": exc.stderr if isinstance(exc.stderr, str) else "",
+            "status": AGENT_TIMEOUT_STATUS,
+            "log_path": "",
+        }
     parsed: dict[str, Any] = {}
     try:
         parsed = json.loads((proc.stdout or "").strip())
@@ -196,6 +225,9 @@ class WaveOrchestrator:
         dry_run: bool = False,
         parallel: int = 2,
         prepare_worktrees: bool = True,
+        agent_timeout_s: float | None = None,
+        ci_wait_s: float = DEFAULT_CI_WAIT_S,
+        ci_poll_s: float = 30.0,
     ) -> None:
         self.issues = list(issues)
         self.github = github
@@ -206,9 +238,14 @@ class WaveOrchestrator:
         self.worktree_base = Path(worktree_base)
         self.prepare_worktrees = prepare_worktrees and not dry_run
         self.runner = runner or self._default_runner
+        self.agent_timeout_s = agent_timeout_s
+        self.ci_wait_s = max(0.0, float(ci_wait_s))
+        self.ci_poll_s = max(0.1, float(ci_poll_s))
 
     def _default_runner(self, agent_id: str, issue_num: int, **kwargs: Any) -> dict[str, Any]:
-        return default_agent_runner(agent_id, issue_num, log_dir=self.log_dir, **kwargs)
+        return default_agent_runner(
+            agent_id, issue_num, log_dir=self.log_dir, timeout_s=self.agent_timeout_s, **kwargs
+        )
 
     # -- worktree lifecycle -------------------------------------------------- #
     @staticmethod
@@ -312,6 +349,24 @@ class WaveOrchestrator:
             record["blockers"].append(f"failed to add {ESCALATION_LABEL}: {exc}")
         return record
 
+    def _check_ci(self, branch: str, pr: dict[str, Any]) -> dict[str, Any]:
+        """Re-check the head SHA's CI exactly like ``gh_ops.py mark-verified`` does."""
+        sha = pr.get("headRefOid") or (pr.get("head") or {}).get("sha") or ""
+        if not sha:
+            try:
+                sha = self.github.get_branch_sha(branch)
+            except Exception as exc:
+                return {"state": gh_ops.CI_PENDING, "reason": f"cannot resolve head SHA: {exc}", "runs": []}
+        try:
+            return self.github.ci_status(
+                sha,
+                wait_s=self.ci_wait_s,
+                poll_s=self.ci_poll_s,
+                require_events=(gh_ops.PR_EVENT,),
+            )
+        except Exception as exc:
+            return {"state": gh_ops.CI_PENDING, "reason": f"CI lookup failed: {exc}", "runs": []}
+
     def _finalize_verified(self, record: dict[str, Any], branch: str) -> dict[str, Any]:
         pr = self.github.find_pr_for_branch(branch)
         if not pr:
@@ -321,8 +376,22 @@ class WaveOrchestrator:
         files = self.github.list_pr_files(pr_num) if pr_num is not None else []
         record["files_changed"] = list(files or [])
         record["high_risk"] = is_high_risk(record["files_changed"])
-        record["status"] = "verified"
+        # status:verified is only trustworthy with green CI on the head SHA.
+        ci = self._check_ci(branch, pr)
+        record["ci"] = ci.get("state", gh_ops.CI_PENDING)
+        if ci.get("state") == gh_ops.CI_SUCCESS:
+            record["status"] = "verified"
+        elif ci.get("state") == gh_ops.CI_FAILURE:
+            record["status"] = CI_FAILED_STATUS
+            record["blockers"].append(f"CI failed: {ci.get('reason', '')}")
+        else:
+            record["status"] = CI_PENDING_STATUS
+            record["blockers"].append(f"CI not finished: {ci.get('reason', '')}")
         return record
+
+    @staticmethod
+    def _timed_out(res: dict[str, Any]) -> bool:
+        return res.get("status") == AGENT_TIMEOUT_STATUS or res.get("returncode") == 124
 
     # -- per-issue state machine -------------------------------------------- #
     def process_issue(self, issue_num: int) -> dict[str, Any]:
@@ -356,6 +425,8 @@ class WaveOrchestrator:
                 dev_agent, issue_num, worktree=str(dev_wt), branch=branch, role="dev"
             ) or {}
             record["log_path"] = dres.get("log_path") or record["log_path"]
+            if self._timed_out(dres):
+                return self._escalate(record, f"dev agent {dev_agent} timed out (status: timeout)")
 
             issue = self.github.get_issue(issue_num) or {}
             status = status_of(issue)
@@ -375,6 +446,8 @@ class WaveOrchestrator:
                 "agent_d", issue_num, worktree=str(verify_wt), branch=branch, role="verifier"
             ) or {}
             record["log_path"] = vres.get("log_path") or record["log_path"]
+            if self._timed_out(vres):
+                return self._escalate(record, "verifier agent_d timed out (status: timeout)")
 
             issue = self.github.get_issue(issue_num) or {}
             status = status_of(issue)
@@ -496,6 +569,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--parallel", type=int, default=2, help="Concurrent issues (default 2)")
     p.add_argument("--dry-run", action="store_true", help="Print the planned wave without executing agents")
     p.add_argument("--summary-json", default=None, help="Write the wave summary records as JSON to this path")
+    p.add_argument(
+        "--agent-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Per agent-run wall-clock limit forwarded to agent_runner --timeout (default: runtime.agent_timeout_s)",
+    )
+    p.add_argument(
+        "--ci-wait",
+        type=float,
+        default=DEFAULT_CI_WAIT_S,
+        metavar="SECONDS",
+        help="After status:verified, poll the head SHA's CI up to SECONDS before reporting ci-pending (default 0)",
+    )
     return p
 
 
@@ -527,6 +614,8 @@ def main(argv: list[str] | None = None) -> int:
         max_bounces=args.max_bounces,
         dry_run=args.dry_run,
         parallel=args.parallel,
+        agent_timeout_s=args.agent_timeout,
+        ci_wait_s=args.ci_wait,
     )
     records = orchestrator.run()
     print("\n" + format_summary(records))

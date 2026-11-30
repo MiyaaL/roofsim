@@ -10,7 +10,10 @@
     "auto_compact_window": 900000,
     "api_timeout_ms": 600000,
     "bash_timeout_ms": 600000,
-    "disable_nonessential_traffic": true
+    "disable_nonessential_traffic": true,
+    "agent_timeout_s": 5400,
+    "done_grace_s": 120,
+    "status_poll_s": 60
   },
   "agents": {
     "agent_a": {
