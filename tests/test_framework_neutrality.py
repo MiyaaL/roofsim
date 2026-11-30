@@ -82,7 +82,6 @@ FORBIDDEN_WORDS: dict[str, str] = {
 # --------------------------------------------------------------------------- #
 _RULES = "src/roofsim/frontends/_builtin_rules.py"
 _HOOK = "src/roofsim/frontends/runtime_hook.py"
-_FUSION = "src/roofsim/passes/fusion.py"
 
 ALLOWLIST: dict[tuple[str, str], str] = {
     # Framework / kernel / model op rules as Python data -> JSON rule packs.
@@ -101,11 +100,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     # framework="sglang" default and the _SOURCE_FRONTENDS table.
     (_HOOK, "vllm"): "#57",
     (_HOOK, "sglang"): "#57",
-    # Fusion presets hard-registered under framework names.
-    (_FUSION, "vllm"): "#63",
-    (_FUSION, "sglang"): "#63",
-    (_FUSION, "deepep"): "#63",
-    (_FUSION, "megamoe"): "#63",
 }
 
 _SUBWORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")

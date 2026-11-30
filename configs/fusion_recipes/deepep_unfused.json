@@ -1,0 +1,9 @@
+{
+  "schema_version": "0.1",
+  "name": "deepep_unfused",
+  "description": "Generic rules; MoE dispatch/combine collectives remain separate nodes.",
+  "rules": [
+    {"rule": "qkv_sibling", "params": {"name": "qkv"}},
+    {"rule": "gemm_epilogue", "params": {"name": "epilogue"}}
+  ]
+}
