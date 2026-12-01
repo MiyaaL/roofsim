@@ -601,6 +601,44 @@ class TestCrossParallelismMatrix(unittest.TestCase):
         self.assertEqual(node_by_id[preds[0]].attributes.get("phase"), "prefill")
         self.assertEqual(node_by_id[succs[0]].attributes.get("phase"), "decode")
 
+    def test_pd_attention_declares_kv_cache(self) -> None:
+        """P-D attention / kv_transfer carry a K+V-wide cache, not the QKV width (#75, as #41).
+
+        Mirrors ``test_decoder_attention_declares_kv_cache`` for the P-D graph,
+        whose cache length symbol is ``S_prefill`` rather than ``S_ctx``.
+        """
+        ints = {k: v for k, v in self.pd_graph.symbolic_dims.items() if isinstance(v, int)}
+        by_id = {n.node_id: n for n in self.pd_graph.nodes}
+        widths = set()
+        for nid in ("p_attn", "d_attn"):
+            node = by_id[nid]
+            a = node.attributes
+            with self.subTest(node=nid):
+                for key in ("num_q_heads", "num_kv_heads", "head_dim"):
+                    self.assertIsInstance(a.get(key), int, key)
+                caches = kv_cache_inputs(node)
+                self.assertEqual(len(caches), 1)
+                cache = caches[0]
+                self.assertEqual(cache.shape[:2], ["B", "S_prefill"])
+                self.assertEqual(len(cache.shape), 3)
+                feature = 2 * a["num_kv_heads"] * a["head_dim"]
+                self.assertEqual(evaluate_dimension(cache.shape[2], ints), feature)
+                qkv = (a["num_q_heads"] + 2 * a["num_kv_heads"]) * a["head_dim"]
+                self.assertEqual(evaluate_dimension(node.inputs[0].shape[1], ints), qkv)
+                self.assertNotEqual(feature, qkv)
+                widths.add(feature)
+                one = node_kv_cache_bytes(node, {**ints, "B": 2, "S_prefill": 1024})
+                two = node_kv_cache_bytes(node, {**ints, "B": 2, "S_prefill": 2048})
+                self.assertGreater(one, 0.0)
+                self.assertEqual(two, 2 * one)
+        self.assertEqual(widths, {1024})
+
+        # The kv_transfer payload is exactly the prefill cache (K+V), end to end.
+        transfer = by_id["pd_kv_transfer"]
+        self.assertEqual(transfer.inputs[0].shape, kv_cache_inputs(by_id["p_attn"])[0].shape)
+        self.assertEqual(transfer.outputs[0].shape, kv_cache_inputs(by_id["d_attn"])[0].shape)
+        self.assertEqual(evaluate_dimension(transfer.inputs[0].shape[2], ints), 1024)
+
     def test_pd_graph_is_valid(self) -> None:
         self.assertEqual(self.pd_graph.validate(), [])
         self.assertEqual(self.pd_graph.schema_version, "0.1")

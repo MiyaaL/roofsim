@@ -191,10 +191,16 @@ def build_pd_simgraph() -> SimGraph:
                 name="prefill_attention",
                 inputs=[
                     _tensor("p_qkv", ["M", "QKV_DIM"]),
-                    _tensor("p_kv_cache", ["B", "S_prefill", "QKV_DIM"]),
+                    _tensor("p_kv_cache", ["B", "S_prefill", "KV_DIM"]),
                 ],
                 outputs=[_tensor("p_attn_out", ["M", h])],
-                attributes={"attention_kind": "gqa", "phase": "prefill"},
+                attributes={
+                    "attention_kind": "gqa",
+                    "phase": "prefill",
+                    "num_q_heads": 16,
+                    "num_kv_heads": 4,
+                    "head_dim": 128,
+                },
             )
         )
         .add_node(
@@ -202,8 +208,8 @@ def build_pd_simgraph() -> SimGraph:
                 node_id="pd_kv_transfer",
                 op_type=OpType.KV_TRANSFER,
                 name="prefill_to_decode_kv_transfer",
-                inputs=[_tensor("p_kv_cache", ["B", "S_prefill", "QKV_DIM"])],
-                outputs=[_tensor("remote_kv_cache", ["B", "S_prefill", "QKV_DIM"])],
+                inputs=[_tensor("p_kv_cache", ["B", "S_prefill", "KV_DIM"])],
+                outputs=[_tensor("remote_kv_cache", ["B", "S_prefill", "KV_DIM"])],
                 attributes={
                     "transfer": "prefill_to_decode",
                     "fabric": "nvlink",
@@ -219,10 +225,16 @@ def build_pd_simgraph() -> SimGraph:
                 name="decode_attention",
                 inputs=[
                     _tensor("d_qkv", ["M", "QKV_DIM"]),
-                    _tensor("remote_kv_cache", ["B", "S_prefill", "QKV_DIM"]),
+                    _tensor("remote_kv_cache", ["B", "S_prefill", "KV_DIM"]),
                 ],
                 outputs=[_tensor("d_attn_out", ["M", h])],
-                attributes={"attention_kind": "gqa", "phase": "decode"},
+                attributes={
+                    "attention_kind": "gqa",
+                    "phase": "decode",
+                    "num_q_heads": 16,
+                    "num_kv_heads": 4,
+                    "head_dim": 128,
+                },
             )
         )
         .connect("p_attn", "pd_kv_transfer", tensor_name="p_kv_cache")
@@ -234,7 +246,8 @@ def build_pd_simgraph() -> SimGraph:
         "B": "B",
         "S_prefill": "S_prefill",
         "H": 2048,
-        "QKV_DIM": 3072,
+        "QKV_DIM": 3072,  # (num_q_heads (16) + 2 * num_kv_heads (4)) * head_dim (128)
+        "KV_DIM": 1024,  # 2 (K, V) * num_kv_heads (4) * head_dim (128) -- #75, as #41
     }
     return graph
 
