@@ -10,7 +10,10 @@
 RoofSim is a **framework-agnostic LLM inference performance simulator** designed to replace fragile, model-hardcoded Roofline spreadsheets with a reproducible, graph-driven, topology-aware software engine.
 
 ### Core Principles
-1. **Zero Overfitting to Any Single Model**: The core IR, lowering passes, cost model, and DAG scheduler MUST NOT encode architecture-specific hacks (no hardcoded layer counts, hidden sizes, or model names). Generality is validated via a **Structural Coverage Matrix** (Dense GQA, Sparse MoE, MLA/Compressed Sparse Attention, Multimodal VLM) before expanding to full vLLM / SGLang model suites.
+1. **Zero Overfitting to Any Single Model, Framework or Recipe**: The core packages (IR, lowering passes, cost model, hardware, DAG scheduler) MUST NOT encode model-, model-family-, framework- (vLLM, SGLang, …), kernel-library- or operator / quantisation-recipe-specific code paths (no hardcoded layer counts, hidden sizes, model or framework names, fusion presets or dequant recipes as constants).
+   - That knowledge lives in versioned data under `configs/` (op-rule packs, fusion recipes, quant recipes) or in adapters registered by name; adding a framework or recipe needs no core code change (see `AGENTS.md` §7).
+   - Generality is validated by the **Structural Coverage Matrix** (Dense GQA, Sparse MoE, MLA/Compressed Sparse Attention, Multimodal VLM) **and** by running more than one framework (SGLang + vLLM model suites) through the same neutral assertions.
+   - Enforced automatically by `tests/test_framework_neutrality.py` (shrink-only allow-list).
 2. **Schema-First & Headless Core**: Every artifact—computation graph (`.simgraph.json`), cluster hardware & network topology (`cluster_hardware.json`), deployment & fusion overrides (`deployment.json`, `graph_patch.json`), and workload (`workload.json`)—is represented by versioned JSON Schemas (`schemas/*.schema.json`). Both the CLI/SDK and the Step 2 ComfyUI-style Node-Graph GUI read and edit the **exact same JSON documents**.
 3. **Zero-GPU Core Execution**: Core simulation (`roofsim.ir`, `passes`, `hardware`, `cost`, `engine`, `exporters`) uses pure Python with **no hard dependency on PyTorch or GPU drivers**. `torch` is an optional extra used only by the FX capture frontend and online runtime hook.
 4. **Two-Phase Separation**:
