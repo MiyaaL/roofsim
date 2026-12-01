@@ -74,11 +74,20 @@ class FakeGitHub:
         issue: dict,
         pr: dict | None = None,
         pr_files: list[str] | None = None,
+        *,
+        ci_state: str = gh_ops.CI_SUCCESS,
+        ci_reason: str = "1 run(s) completed/success",
+        head_sha: str = "a" * 40,
     ) -> None:
         self.issue = copy.deepcopy(issue)
         self.pr = pr
         self.pr_files = pr_files or []
         self.added_labels: list[tuple[int, str]] = []
+        # Issue #70: wave_runner re-checks CI before reporting ``verified``.
+        self.ci_state = ci_state
+        self.ci_reason = ci_reason
+        self.head_sha = head_sha
+        self.ci_calls: list[dict] = []
 
     # -- reads --------------------------------------------------------------- #
     def get_issue(self, issue_num: int) -> dict:
@@ -95,6 +104,13 @@ class FakeGitHub:
 
     def list_issues(self, label: str | None = None, state: str = "open") -> list[dict]:
         return [copy.deepcopy(self.issue)]
+
+    def get_branch_sha(self, branch: str) -> str:
+        return self.head_sha
+
+    def ci_status(self, head_sha: str, **kwargs) -> dict:
+        self.ci_calls.append({"head_sha": head_sha, **kwargs})
+        return {"state": self.ci_state, "reason": self.ci_reason, "runs": []}
 
     # -- writes -------------------------------------------------------------- #
     def add_label(self, issue_num: int, label: str) -> None:
@@ -186,20 +202,20 @@ class TestRunCommandWiring(unittest.TestCase):
     def test_print_mode_stdin_is_devnull(self) -> None:
         observed: dict = {}
 
-        def fake_run(cmd, **kwargs):
+        def fake_supervise(cmd, **kwargs):
             observed.update(kwargs)
             observed["cmd"] = cmd
-            return _fake_completed()
+            return {"returncode": 0, "stdout": "", "stderr": "", "outcome": "exited", "elapsed_s": 0.0}
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(agent_runner, "hydrate_issue_task", return_value="HYDRATED"), \
-                 mock.patch.object(agent_runner.subprocess, "run", side_effect=fake_run):
+                 mock.patch.object(agent_runner, "supervise_agent", side_effect=fake_supervise):
                 rc = agent_runner.main(
                     ["run", "agent_c", "--issue", "8", "--task", "EXTRA TASK", "-p", "--log-dir", tmp]
                 )
         self.assertEqual(rc, 0)
         self.assertIs(observed["stdin"], subprocess.DEVNULL)
-        self.assertTrue(observed["capture_output"])
+        self.assertTrue(observed["capture"])
         # --task and hydrated issue context are combined into the prompt.
         prompt = observed["cmd"][-1]
         self.assertIn("EXTRA TASK", prompt)
@@ -208,15 +224,15 @@ class TestRunCommandWiring(unittest.TestCase):
     def test_interactive_mode_does_not_force_devnull(self) -> None:
         observed: dict = {}
 
-        def fake_run(cmd, **kwargs):
+        def fake_supervise(cmd, **kwargs):
             observed.update(kwargs)
-            return _fake_completed()
+            return {"returncode": 0, "stdout": "", "stderr": "", "outcome": "exited", "elapsed_s": 0.0}
 
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(agent_runner.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(agent_runner, "supervise_agent", side_effect=fake_supervise):
                 rc = agent_runner.main(["run", "agent_c", "--task", "x", "--log-dir", tmp])
         self.assertEqual(rc, 0)
-        self.assertNotIn("stdin", observed)
+        self.assertIsNone(observed["stdin"])
 
 
 # --------------------------------------------------------------------------- #
@@ -253,15 +269,19 @@ class TestReceiptAndLogging(unittest.TestCase):
     def test_cli_receipt_writes_full_transcript_to_log_dir(self) -> None:
         transcript = "https://github.com/o/r/pull/7\nghp_abcdefghijklmnop1234567890\nRan 3 tests\nOK\n"
 
-        def fake_run(cmd, **kwargs):
-            if cmd and cmd[0] == "git":
-                return _fake_completed()
-            return _fake_completed(stdout=transcript)
+        def fake_supervise(cmd, **kwargs):
+            return {
+                "returncode": 0,
+                "stdout": transcript,
+                "stderr": "",
+                "outcome": "exited",
+                "elapsed_s": 0.0,
+            }
 
         buf = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(agent_runner, "hydrate_issue_task", return_value="HYDRATED"), \
-                 mock.patch.object(agent_runner.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(agent_runner, "supervise_agent", side_effect=fake_supervise), \
                  contextlib.redirect_stdout(buf):
                 rc = agent_runner.main(
                     ["run", "agent_c", "--issue", "8", "-p", "--receipt", "--log-dir", tmp]

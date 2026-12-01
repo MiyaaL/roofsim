@@ -2,9 +2,21 @@ name: RoofSim CI
 
 on:
   push:
-    branches: [main]
+    # Issue branches get CI on every push so dev agents can report a CI
+    # conclusion at hand-off (Issue #70); main runs the post-merge check.
+    branches: [main, "feat/**", "fix/**", "test/**", "chore/**"]
   pull_request:
     branches: [main]
+
+# One CI pipeline per commit SHA: when a PR is opened on an already-pushed
+# issue-branch SHA, the PR run cancels the still-running push run for that same
+# SHA instead of running twice in parallel. Push runs never cancel PR runs (they
+# queue), so the PR run is always the surviving gate that `gh_ops.py
+# mark-verified` requires. Different SHAs (incl. merge commits on main) never
+# share a group.
+concurrency:
+  group: ci-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   core-checks:
