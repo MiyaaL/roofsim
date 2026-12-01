@@ -137,6 +137,10 @@ class CaptureReport:
 class CaptureResult:
     graph: SimGraph
     report: CaptureReport
+    #: FX node name -> sorted ``(kind, key)`` origins (see ``graph_module_to_simgraph``).
+    origins: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    #: SimNode id -> ``(placeholder, input tensor name)`` pairs of the graph inputs it reads.
+    node_inputs: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -303,6 +307,9 @@ class _SymbolPrinter:
 
 
 #: Ops that only change dtype / layout of one tensor (looked through by scope splitting).
+#: FX ops that compute a value (Dynamo graphs use ``call_method`` for Tensor methods).
+_CALL_OPS = ("call_function", "call_method")
+
 _CAST_OPS = frozenset({
     "aten::to", "aten::_to_copy", "aten::type_as", "aten::float", "aten::half",
     "aten::bfloat16", "aten::contiguous", "aten::clone",
@@ -406,8 +413,13 @@ class _Converter:
         symbol_names: Mapping[str, str],
         report: CaptureReport,
         collapse_modules: bool = True,
+        constant_placeholders: Iterable[str] = (),
     ) -> None:
         self.torch = require_torch()
+        self.constant_placeholders = frozenset(constant_placeholders)
+        #: SimNode id -> ``(placeholder, input tensor name)`` pairs: the graph inputs it reads.
+        self.node_inputs: dict[str, list[tuple[str, str]]] = {}
+        self._input_reads: set[tuple[str, str]] = set()
         self.gm = gm
         self.registry = registry
         self.strict = strict
@@ -612,7 +624,8 @@ class _Converter:
             if op == "placeholder":
                 key = self.weight_placeholders.get(fx_node.name)
                 if key is not None:
-                    self._register_weight(key, fx_node)
+                    kind = "table" if fx_node.name in self.constant_placeholders else "parameter"
+                    self._register_weight(key, fx_node, kind=kind)
                 else:
                     self.origins[fx_node.name] = frozenset({("input", fx_node.name)})
                 continue
@@ -822,10 +835,13 @@ class _Converter:
                     self.weight_owner[key] = fx_node.name
                     weights.append(self.weight_meta[key])
             if activ or not weight_keys:
-                inputs.extend(self._tensor_list(arg.name, self._value(arg)))
+                metas = self._tensor_list(arg.name, self._value(arg))
+                inputs.extend(metas)
                 for kind, k in sorted(origin):
                     if kind == "node":
                         sources.append((k, arg.name))
+                    elif kind == "input":
+                        self._input_reads.update((k, t.name) for t in metas)
         return inputs, weights, tied, sources
 
     def _emit(
@@ -865,6 +881,8 @@ class _Converter:
             # Integer / boolean bookkeeping (index casts, position arithmetic) does no
             # floating-point work: bill it as memory traffic only.
             attributes["flops"] = 0
+        self.node_inputs[node_id] = sorted(self._input_reads)
+        self._input_reads = set()
         node = SimNode(
             node_id=node_id,
             op_type=op_type,
@@ -888,6 +906,10 @@ class _Converter:
         outputs = self._tensor_list(fx_node.name, value)
         candidates = candidate_names(fx_node, self.gm)
         rule: OpMappingRule | None = self.registry.resolve(candidates)
+        if not outputs and not (rule is not None and rule.skip):
+            # In-place kernels returning nothing (``fused_qknorm(q, k)``, ``buf.copy_(x)``):
+            # the tensors they write are their outputs.
+            outputs = self._written_outputs([fx_node])
         produces_tensor = bool(outputs)
         if (rule is not None and rule.skip) or not produces_tensor:
             # Pass-through: bypass this op in the data-flow graph.  Values that are
@@ -967,8 +989,16 @@ class _Converter:
         """FX nodes written in place by ``fx_node`` (``out=`` / ``self`` of ``op_``), per its schema."""
         from torch.fx import Node
 
-        schema = getattr(fx_node.target, "_schema", None)
-        if schema is None or fx_node.op != "call_function":
+        schema = None
+        if fx_node.op == "call_function":
+            schema = getattr(fx_node.target, "_schema", None)
+            if schema is None:  # OpOverloadPacket: the default overload's schema
+                schema = getattr(getattr(fx_node.target, "default", None), "_schema", None)
+        elif fx_node.op == "call_method" and isinstance(fx_node.target, str):
+            # ``x.copy_(y)``: the aten op of the same name, ``self`` being args[0].
+            packet = getattr(self.torch.ops.aten, fx_node.target, None)
+            schema = getattr(getattr(packet, "default", None), "_schema", None)
+        if schema is None:
             return []
         out: list[Any] = []
         for i, arg in enumerate(schema.arguments):
@@ -980,6 +1010,18 @@ class _Converter:
                 value = fx_node.args[i]
             if isinstance(value, Node):
                 out.append(value)
+        return out
+
+    def _written_outputs(self, members: list[Any], internal: set[str] | None = None) -> list[TensorMeta]:
+        """Tensors written in place by ``members`` that live outside them (deduplicated)."""
+        out: list[TensorMeta] = []
+        seen: set[str] = set()
+        for m in members:
+            for target in self._mutated_args(m):
+                if target.name in seen or (internal is not None and target.name in internal):
+                    continue
+                seen.add(target.name)
+                out.extend(self._tensor_list(target.name, self._value(target)))
         return out
 
     def _propagate_mutation(self, fx_node: Any, node_id: str) -> None:
@@ -996,14 +1038,14 @@ class _Converter:
         seen: set[str] = set()
         while stack:
             target = stack.pop()
-            if target.name in seen or target.op != "call_function":
+            if target.name in seen or target.op not in _CALL_OPS:
                 continue
             seen.add(target.name)
             self.origins[target.name] = origin
             if self._is_pass_through(target):
                 stack.extend(a for a in self._arg_nodes(target) if self._holds_tensor(self._value(a)))
             for user in target.users:
-                if user is not fx_node and user.op == "call_function" and self._is_pass_through(user) \
+                if user is not fx_node and user.op in _CALL_OPS and self._is_pass_through(user) \
                         and self._holds_tensor(self._value(user)):
                     stack.append(user)
 
@@ -1089,6 +1131,10 @@ class _Converter:
         for m in escaping:
             outputs.extend(self._tensor_list(m.name, self._value(m)))
         self.report.num_collapsed += len(members)
+        written = False
+        if not outputs:
+            outputs = self._written_outputs(members, member_names)
+            written = bool(outputs)
         if not outputs:
             # Nothing observable leaves the scope (e.g. a pure in-place cache write):
             # treat it like a skipped op.
@@ -1103,11 +1149,16 @@ class _Converter:
                 if a.name not in member_names:
                     seen.setdefault(a, None)
         inputs, weights, tied, sources = self._route_args(members[0], seen, internal=member_names)
+        if written:
+            # An output buffer the scope only writes into is not read.
+            targets = {o.name for o in outputs}
+            inputs = [t for t in inputs if t.name not in targets]
         inputs = self._order_inputs(inputs, seen, tied)
-        node_id = escaping[-1].name if not suffix else f"{escaping[-1].name}_{suffix}"
+        last = escaping[-1] if escaping else members[-1]
+        node_id = last.name if not suffix else f"{last.name}_{suffix}"
         candidates = list(scope.candidates)
         ctx = FxOpContext(
-            fx_node=escaping[-1],
+            fx_node=last,
             candidates=candidates,
             base_name=candidates[-1],
             inputs=inputs,
@@ -1137,6 +1188,9 @@ class _Converter:
             extra,
         )
         self._set_member_origins(members, member_names, node.node_id)
+        if written:
+            for m in members:
+                self._propagate_mutation(m, node.node_id)
         if not suffix:  # count module calls, not the pieces a split call emits
             key = candidates[0]
             self.report.module_scopes[key] = self.report.module_scopes.get(key, 0) + 1
@@ -1159,6 +1213,7 @@ def graph_module_to_simgraph(
     strict: bool = False,
     weight_placeholders: Mapping[str, str] | None = None,
     symbol_names: Mapping[str, str] | None = None,
+    constant_placeholders: Iterable[str] = (),
     fold_layers: bool = False,
     fold_min_block_size: int = 4,
     fold_stage: str = "custom",
@@ -1171,7 +1226,13 @@ def graph_module_to_simgraph(
     ``meta["example_value"]`` (TorchDynamo).  ``weight_placeholders`` maps
     placeholder names that are really parameters/buffers to a stable weight
     key; ``get_attr`` tensors are weights, aliases or constants (see the
-    module docstring).
+    module docstring).  ``constant_placeholders`` (a subset of
+    ``weight_placeholders``) are derived lookup tables (rotary caches ...):
+    constants attached to no node.  ``CaptureResult.origins`` maps every FX
+    node name to what produced its value (``("node", id)``, ``("input",
+    placeholder)`` or ``("weight", key)``) and ``CaptureResult.node_inputs``
+    the input placeholders each SimNode reads, for callers that relate a
+    graph's inputs and outputs to its SimNodes (online fragment stitching).
     ``collapse_modules=False`` disables ``module::`` scope collapsing.
     Transparent higher-order wrappers are inlined into ``gm`` in place.
     """
@@ -1186,6 +1247,7 @@ def graph_module_to_simgraph(
         symbol_names=symbol_names or {},
         report=rep,
         collapse_modules=collapse_modules,
+        constant_placeholders=constant_placeholders,
     )
     nodes, edges = conv.convert()
     if strict and rep.unmapped_ops:
@@ -1209,7 +1271,8 @@ def graph_module_to_simgraph(
         rep.folded_groups = [g.to_dict() for g in graph.layer_groups]
     rep.symbolic_dims = symbols
     rep.num_sim_nodes = len(graph.nodes)
-    return CaptureResult(graph=graph, report=rep)
+    return CaptureResult(graph=graph, report=rep, origins={k: sorted(v) for k, v in conv.origins.items()},
+                         node_inputs=conv.node_inputs)
 
 
 # --------------------------------------------------------------------------- #
