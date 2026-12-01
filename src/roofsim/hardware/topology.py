@@ -43,6 +43,7 @@ class PrecisionResolution:
     compute_pflops: float
     capability: str
     requires_dequant: bool
+    emulated: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,11 +76,10 @@ class FabricRoute:
     oversubscription: float
 
 
-_NATIVE_CAPABILITIES = ("native",)
-_DEQUANT_CAPABILITIES = {
-    "dequant_to_fp8": "fp8",
-    "dequant_to_bf16": "bf16",
-}
+_NATIVE_CAPABILITY = "native"
+_UNSUPPORTED_CAPABILITY = "unsupported"
+_DEQUANT_PREFIX = "dequant_to_"
+_EMULATED_PREFIX = "emulated_"
 
 
 @dataclass
@@ -181,9 +181,15 @@ class ClusterTopology:
         Capability semantics (from ``cluster_hardware.schema.json``):
 
         * ``native`` — run as requested at the native peak.
-        * ``dequant_to_fp8`` / ``dequant_to_bf16`` — dequantize to the wider
-          dtype and bill compute at that dtype's peak (``requires_dequant``).
+        * ``dequant_to_<dtype>`` — dequantize to ``<dtype>`` and bill compute at
+          that dtype's peak (``requires_dequant=True``).
+        * ``emulated_<dtype>`` — emulate at ``<dtype>``'s peak (``emulated=True``,
+          ``requires_dequant=False``).
         * ``unsupported`` — raise :class:`ValueError`.
+
+        ``<dtype>`` may be any key of the chip's ``compute_pflops``; a target
+        dtype the chip has no positive peak for raises :class:`ValueError`
+        naming the chip and the dtype.
 
         For legacy profiles that omit a ``precision_capabilities`` entry, the
         dtype is considered native when a positive ``compute_pflops`` exists.
@@ -205,13 +211,19 @@ class ClusterTopology:
                     f"Chip '{chip_name}' has no precision capability for dtype '{dtype_key}'"
                 )
 
-        if capability == "unsupported":
+        capability = str(capability)
+        if capability == _UNSUPPORTED_CAPABILITY:
             raise ValueError(f"Chip '{chip_name}' does not support dtype '{dtype_key}'")
 
-        if capability in _NATIVE_CAPABILITIES:
+        requires_dequant = emulated = False
+        if capability == _NATIVE_CAPABILITY:
             effective_dtype = dtype_key
-        elif capability in _DEQUANT_CAPABILITIES:
-            effective_dtype = _DEQUANT_CAPABILITIES[capability]
+        elif capability.startswith(_DEQUANT_PREFIX) and len(capability) > len(_DEQUANT_PREFIX):
+            effective_dtype = capability[len(_DEQUANT_PREFIX):]
+            requires_dequant = True
+        elif capability.startswith(_EMULATED_PREFIX) and len(capability) > len(_EMULATED_PREFIX):
+            effective_dtype = capability[len(_EMULATED_PREFIX):]
+            emulated = True
         else:
             raise ValueError(
                 f"Chip '{chip_name}' declares unknown precision capability "
@@ -229,8 +241,9 @@ class ClusterTopology:
             requested_dtype=dtype_key,
             effective_compute_dtype=effective_dtype,
             compute_pflops=compute_pflops,
-            capability=str(capability),
-            requires_dequant=capability != "native",
+            capability=capability,
+            requires_dequant=requires_dequant,
+            emulated=emulated,
         )
 
     # ------------------------------------------------------------------

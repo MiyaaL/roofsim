@@ -30,7 +30,8 @@
             "type": "object",
             "additionalProperties": {
               "type": "string",
-              "enum": ["native", "dequant_to_fp8", "dequant_to_bf16", "unsupported"]
+              "pattern": "^(native|unsupported|dequant_to_[a-z0-9_]+|emulated_[a-z0-9_]+)$",
+              "examples": ["native", "dequant_to_fp8", "dequant_to_bf16", "unsupported"]
             }
           },
           "hbm": {

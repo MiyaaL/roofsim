@@ -60,9 +60,13 @@ MODEL_UNFOLDED_NAME = "model_unfolded.simgraph.json"
 STITCH_REPORT_NAME = "stitch_report.json"
 FRAGMENT_SUFFIX = ".fragment.json"
 _LOCAL_SOURCE = re.compile(r"^L\['[^']+'\]$")
-_SOURCE_FRONTENDS = {"vllm": "vllm_runtime_hook", "sglang": "sglang_runtime_hook"}
 _SOURCE_KEY = re.compile(r"\['([^']*)'\]|\[(\d+)\]|\.([A-Za-z_][A-Za-z0-9_]*)")
 _WEIGHT_CONTAINERS = ("_parameters", "_buffers")
+
+
+def _source_frontend(framework: str) -> str:
+    """``source_frontend`` value for a hook attached to ``framework``: ``<framework>_runtime_hook``."""
+    return f"{framework}_runtime_hook"
 
 
 def _source_name(grapharg: Any) -> str | None:
@@ -284,7 +288,7 @@ class RoofSimCaptureBackend:
             entries.sort(key=lambda e: e["index"])
             doc = {
                 "framework": self.framework,
-                "source_frontend": _SOURCE_FRONTENDS.get(self.framework, "sglang_runtime_hook"),
+                "source_frontend": _source_frontend(self.framework),
                 "num_subgraphs": len(entries),
                 "subgraphs": entries,
             }
@@ -304,7 +308,7 @@ class RoofSimCaptureBackend:
             registry=registry,
             graph_id=name,
             model_name=name,
-            source_frontend=_SOURCE_FRONTENDS.get(self.framework, "sglang_runtime_hook"),
+            source_frontend=_source_frontend(self.framework),
             strict=self.strict,
             weight_placeholders=weights,
             constant_placeholders=tables,
@@ -461,7 +465,7 @@ def stitch_capture(
     if not framework:
         raise ValueError(f"{root}: no framework recorded in the manifest; pass framework= explicitly")
     framework = str(framework)
-    source = str(source_frontend or manifest.get("source_frontend") or f"{framework}_runtime_hook")
+    source = str(source_frontend or manifest.get("source_frontend") or _source_frontend(framework))
     failed = sorted(e.get("file") or str(e.get("index")) for e in manifest.get("subgraphs", ())
                     if e.get("status") != "ok")
     known = [c for c in calls if c.fragment_id in specs]
