@@ -15,9 +15,11 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 import venv
+from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -119,6 +121,64 @@ class BundledPackFilesTest(unittest.TestCase):
         self.assertIn('"share/roofsim/configs/op_rules" = ["configs/op_rules/*.json"]', text)
 
 
+def _clean_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    return env
+
+
+def _prefix_python(prefix: Path) -> Path:
+    return prefix / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _prefix_console_script(prefix: Path) -> Path:
+    return prefix / ("Scripts/roofsim.exe" if os.name == "nt" else "bin/roofsim")
+
+
+def _ambient_console_scripts() -> list[Path]:
+    """Console scripts the *running* environment installed for this project."""
+    scripts = sysconfig.get_path("scripts")
+    if not scripts:
+        return []
+    path = Path(scripts) / ("roofsim.exe" if os.name == "nt" else "roofsim")
+    return [path] if path.is_file() else []
+
+
+def _install_into_temp_prefix(tmp_path: Path, env: dict[str, str]) -> Path:
+    """Build the project from a copy and install that wheel into ``tmp_path/venv``.
+
+    The install is deliberately isolated: ``--ignore-installed`` stops pip from
+    treating the running environment's copy of this very project as a
+    reinstall target and uninstalling it (which would delete its console
+    script, see :class:`TempPrefixInstallIsolationTest`).
+    """
+    # Build from a copy: an in-tree build would leave build/ and *.egg-info behind.
+    project = tmp_path / "project"
+    ignore = shutil.ignore_patterns("__pycache__", "*.egg-info", "*.pyc")
+    for sub in ("src", "configs"):
+        shutil.copytree(ROOT / sub, project / sub, ignore=ignore)
+    for name in ("pyproject.toml", "README.md"):
+        shutil.copy2(ROOT / name, project / name)
+    build = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
+         "--no-index", "-q", "-w", str(tmp_path / "dist"), str(project)],
+        capture_output=True, text=True, env=env, timeout=300,
+    )
+    if build.returncode != 0:
+        raise unittest.SkipTest(f"cannot build a wheel here: {build.stderr.strip()[-300:]}")
+    (wheel,) = (tmp_path / "dist").glob("roofsim-*.whl")
+    prefix = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False).create(prefix)
+    install = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--no-deps", "--no-index", "--ignore-installed",
+         "--no-warn-script-location", "-q", "--prefix", str(prefix), str(wheel)],
+        capture_output=True, text=True, env=env, timeout=300,
+    )
+    if install.returncode != 0:
+        raise AssertionError(f"installing the built wheel failed: {install.stderr}")
+    return prefix
+
+
 @unittest.skipUnless(
     importlib.util.find_spec("setuptools") and importlib.util.find_spec("pip"),
     "building a wheel needs setuptools and pip",
@@ -129,32 +189,9 @@ class InstalledWheelTest(unittest.TestCase):
     def test_installed_wheel_loads_bundled_packs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
-            env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-            # Build from a copy: an in-tree build would leave build/ and *.egg-info behind.
-            project = tmp_path / "project"
-            ignore = shutil.ignore_patterns("__pycache__", "*.egg-info", "*.pyc")
-            for sub in ("src", "configs"):
-                shutil.copytree(ROOT / sub, project / sub, ignore=ignore)
-            for name in ("pyproject.toml", "README.md"):
-                shutil.copy2(ROOT / name, project / name)
-            build = subprocess.run(
-                [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
-                 "--no-index", "-q", "-w", str(tmp_path / "dist"), str(project)],
-                capture_output=True, text=True, env=env, timeout=300,
-            )
-            if build.returncode != 0:
-                self.skipTest(f"cannot build a wheel here: {build.stderr.strip()[-300:]}")
-            (wheel,) = (tmp_path / "dist").glob("roofsim-*.whl")
-            prefix = tmp_path / "venv"
-            venv.EnvBuilder(with_pip=False).create(prefix)
-            install = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--no-deps", "--no-index", "-q",
-                 "--prefix", str(prefix), str(wheel)],
-                capture_output=True, text=True, env=env, timeout=300,
-            )
-            self.assertEqual(install.returncode, 0, install.stderr)
-            python = prefix / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            env = _clean_env()
+            prefix = _install_into_temp_prefix(tmp_path, env)
+            python = _prefix_python(prefix)
             probe = (
                 "import json; from roofsim.frontends.op_registry import bundled_op_rules_dir, "
                 "default_registry; print(json.dumps({'dir': str(bundled_op_rules_dir()), "
@@ -171,6 +208,67 @@ class InstalledWheelTest(unittest.TestCase):
                 (prefix / "share" / "roofsim" / "configs" / OP_RULES_DIRNAME).resolve(),
             )
             self.assertEqual(out["table"], json.loads(GOLDEN.read_text(encoding="utf-8")))
+
+    def test_installed_console_script_runs(self) -> None:
+        """The wheel installs a working ``roofsim`` console script, not just an importable module."""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _clean_env()
+            prefix = _install_into_temp_prefix(Path(tmp), env)
+            script = _prefix_console_script(prefix)
+            self.assertTrue(script.is_file(), f"console script missing from the wheel install: {script}")
+            run = subprocess.run(
+                [str(_prefix_python(prefix)), str(script), "info"],
+                capture_output=True, text=True, env=env, cwd=tmp, timeout=120,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("RoofSim", run.stdout)
+
+
+class AmbientConsoleScriptTest(unittest.TestCase):
+    """Whatever installed this package must leave a runnable ``roofsim`` script.
+
+    Regression for Issue #57 CI on Python 3.10: the test suite deleted the
+    console script installed by ``pip install -e .`` and the next CI step died
+    with ``roofsim: command not found`` (exit 127).  Runs in CI on every Python
+    version that has the package installed; skips in a bare source checkout.
+    """
+
+    def test_ambient_console_script_runs(self) -> None:
+        scripts = _ambient_console_scripts()
+        if not scripts:
+            self.skipTest("roofsim is not installed as a console script in this environment")
+        run = subprocess.run([str(scripts[0]), "info"], capture_output=True, text=True,
+                             env=_clean_env(), timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("RoofSim", run.stdout)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("setuptools") and importlib.util.find_spec("pip"),
+    "building a wheel needs setuptools and pip",
+)
+class TempPrefixInstallIsolationTest(unittest.TestCase):
+    """Installing into a temporary prefix must leave the running environment alone.
+
+    Regression for Issue #57: ``pip install --prefix <tmp>`` of the project the
+    CI job had just installed editable made pip uninstall that ambient copy,
+    deleting its ``roofsim`` console script.  A later CI step then died with
+    ``roofsim: command not found`` (exit 127) on Python 3.10.
+    """
+
+    def test_temp_prefix_install_keeps_the_ambient_distribution(self) -> None:
+        try:
+            before = metadata.distribution("roofsim")
+        except metadata.PackageNotFoundError:
+            self.skipTest("roofsim is not installed in this environment")
+        scripts = _ambient_console_scripts()
+        with tempfile.TemporaryDirectory() as tmp:
+            _install_into_temp_prefix(Path(tmp), _clean_env())
+        after = metadata.distribution("roofsim")  # raises if the temp install uninstalled it
+        self.assertEqual(after.version, before.version)
+        self.assertEqual(str(after.locate_file("")), str(before.locate_file("")))
+        self.assertEqual([str(p) for p in scripts if not p.exists()], [],
+                         "temporary wheel install removed the ambient console script(s)")
 
 
 class RulePackFormatTest(unittest.TestCase):
