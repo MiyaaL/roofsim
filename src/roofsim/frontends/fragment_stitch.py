@@ -47,6 +47,19 @@ Algorithm (per forward, in execution order)
 3. Fragment weights are matched by tensor identity too: a parameter already
    owned by an earlier node (tied embeddings) is a tied input of later nodes.
 
+Dynamic-shape fragments (one compile serving every size, e.g. a runtime that
+marks the token axis dynamic) carry Dynamo symbols (``s0``, ``s72``, ...) in
+their shapes.  Each call binds them to concrete sizes by comparing the
+symbolic shape of every node input fed by a tensor placeholder with the
+runtime shape of that tensor; the stitched forward is concrete, like one of a
+static-shape capture, and the across-forward step below re-symbolizes it.
+
+Each stitched forward is labelled with a **phase** (:func:`forward_phase`):
+``prefill`` when it computes more token positions than it samples
+(``lm_head`` rows < tokens), ``decode`` when they match; without an
+``lm_head`` in the captured graph the caller's ``decode_max_tokens`` (the
+largest number of sequences decoding at once) decides.
+
 Across forwards: each distinct fragment sequence is stitched once; the
 forwards run for different batch sizes are aligned node by node and every
 dimension equal to ``k * tokens`` in all of them becomes symbolic
@@ -368,6 +381,101 @@ def _flat(ref: TensorRef, tokens: int) -> list[int]:
     return [tokens, width]
 
 
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ARITH = re.compile(r"[0-9+\-*/%() ]+")
+
+
+def _eval_int(expr: str) -> int | None:
+    """Value of an integer arithmetic expression (``+ - * // %`` and parentheses), else ``None``."""
+    import ast
+
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def ev(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -ev(node.operand)
+        if isinstance(node, ast.BinOp):
+            a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Add):
+                return a + b
+            if isinstance(node.op, ast.Sub):
+                return a - b
+            if isinstance(node.op, ast.Mult):
+                return a * b
+            if isinstance(node.op, ast.FloorDiv) and b:
+                return a // b
+            if isinstance(node.op, ast.Div) and b and a % b == 0:
+                return a // b
+            if isinstance(node.op, ast.Mod) and b:
+                return a % b
+        raise ValueError(expr)
+
+    try:
+        return ev(tree)
+    except (ValueError, RecursionError):
+        return None
+
+
+def bind_value(value: Any, binding: Mapping[str, int]) -> Any:
+    """``value`` with the symbols of ``binding`` substituted; fully bound expressions become ints."""
+    if not isinstance(value, str) or not binding:
+        return value
+    if value in binding:
+        return binding[value]
+    names = set(_IDENT.findall(value))
+    if not names or not names & set(binding):
+        return value
+    text = _IDENT.sub(lambda m: str(binding.get(m.group(0), m.group(0))), value)
+    if _ARITH.fullmatch(text):
+        result = _eval_int(text)
+        if result is not None:
+            return result
+    return text
+
+
+def call_symbol_binding(spec: FragmentSpec, call: FragmentCall) -> dict[str, int]:
+    """Dynamo symbols of a dynamic-shape fragment bound to this call's concrete sizes.
+
+    A symbolic dimension of a node input fed by tensor placeholder ``p`` takes
+    the size of the same dimension of the tensor passed as argument ``p``.
+    Conflicting observations leave the symbol unbound.
+    """
+    binding: dict[str, int] = {}
+    conflicts: set[str] = set()
+    metas = {n.node_id: {t.name: t for t in n.inputs} for n in spec.graph.nodes}
+    for node_id, pairs in spec.node_inputs.items():
+        by_name = metas.get(node_id, {})
+        for p, tensor in pairs:
+            meta = by_name.get(tensor)
+            ref = call.inputs[p] if p < len(call.inputs) else None
+            if meta is None or ref is None or len(meta.shape) != len(ref.shape):
+                continue
+            for dim, size in zip(meta.shape, ref.shape, strict=True):
+                if isinstance(dim, str) and _IDENT.fullmatch(dim):
+                    if binding.get(dim, size) != size:
+                        conflicts.add(dim)
+                    binding[dim] = size
+    for name in conflicts:
+        binding.pop(name, None)
+    return binding
+
+
+def _bind_node(node: SimNode, binding: Mapping[str, int]) -> None:
+    if not binding:
+        return
+    for t in [*node.inputs, *node.weights, *node.outputs]:
+        t.shape = [bind_value(d, binding) for d in t.shape]
+    for key, value in list(node.attributes.items()):
+        node.attributes[key] = bind_value(value, binding)
+
+
 class _Stitcher:
     def __init__(self, specs: Mapping[str, FragmentSpec], calls: Sequence[FragmentCall], graph_id: str,
                  model_name: str, source_frontend: str) -> None:
@@ -615,6 +723,7 @@ class _Stitcher:
     def _emit(self, i: int, call: FragmentCall, spec: FragmentSpec, resolved: dict[int, str | None]) -> None:
         prefix = f"c{i}"
         windex = spec.weight_index()
+        binding = call_symbol_binding(spec, call)
         ids = {n.node_id: f"{prefix}.{n.node_id}" for n in spec.graph.nodes}
         keep = {w.name for n in spec.graph.nodes for w in n.weights} | set(windex)
 
@@ -626,6 +735,7 @@ class _Stitcher:
             node = SimNode.from_dict(src.to_dict())
             node.node_id = node.name = ids[src.node_id]
             node.layer_group_id = None
+            _bind_node(node, binding)
             for t in [*node.inputs, *node.outputs]:
                 t.name = local(t.name) or t.name
             kept: list[TensorMeta] = []
@@ -779,22 +889,70 @@ def _rebind_expr(value: Any, old: str, new: str) -> Any:
     return value.replace(f"({old})", f"({new})")
 
 
-def rebind_lm_head_rows(graph: SimGraph, *, token_symbol: str = TOKEN_SYMBOL, batch_symbol: str = BATCH_SYMBOL) -> int:
+def rebind_lm_head_rows(
+    graph: SimGraph, *, token_symbol: str = TOKEN_SYMBOL, batch_symbol: str = BATCH_SYMBOL,
+    inputs: bool = True,
+) -> int:
     """``lm_head`` projects one row per sequence (the sampled position), not every token.
 
     In a decode capture tokens and sequences coincide, so the shapes cannot
     tell them apart; serving runtimes prune hidden states before the
-    vocabulary projection.  Returns the number of rewritten nodes.
+    vocabulary projection.  With ``inputs=False`` (a graph built from prefill
+    forwards, whose ``lm_head`` may receive every token's hidden state and
+    prune inside) only outputs and attributes are rebound.  Returns the number
+    of rewritten nodes.
     """
     count = 0
     for node in graph.nodes:
         if node.op_type is not OpType.LM_HEAD:
             continue
-        for t in [*node.inputs, *node.outputs]:
+        for t in [*(node.inputs if inputs else ()), *node.outputs]:
             t.shape = [_rebind_expr(d, token_symbol, batch_symbol) for d in t.shape]
         for key, value in list(node.attributes.items()):
             node.attributes[key] = _rebind_expr(value, token_symbol, batch_symbol)
         count += 1
+    return count
+
+
+def symbolize_lm_head_rows(
+    graph: SimGraph, variants: Sequence[SimGraph], *, symbol: str = BATCH_SYMBOL
+) -> int:
+    """Symbolize ``lm_head`` values proportional to its row count (sequences) across variants.
+
+    ``graph`` is structurally identical to every graph of ``variants`` (see
+    :func:`symbolize_variants`).  In prefill forwards the number of sampled
+    rows differs from the token count, so values ``k * rows`` (output rows,
+    FLOPs) stay concrete after token symbolization; they become ``symbol``
+    (``k == 1``) or ``"k*(symbol)"``.  Returns the number of values rewritten.
+    """
+    if len(variants) < 2 or any(len(v.nodes) != len(graph.nodes) for v in variants):
+        return 0
+    count = 0
+    for idx, node in enumerate(graph.nodes):
+        if node.op_type is not OpType.LM_HEAD:
+            continue
+        peers = [v.nodes[idx] for v in variants]
+        rows = [_logit_rows(p) for p in peers]
+        if any(r is None for r in rows):
+            continue
+        scales = [int(r) for r in rows if r is not None]
+        for attr in ("inputs", "outputs"):
+            for t_idx, tensor in enumerate(getattr(node, attr)):
+                for d_idx, dim in enumerate(tensor.shape):
+                    if not isinstance(dim, int):
+                        continue
+                    values = [getattr(p, attr)[t_idx].shape[d_idx] for p in peers]
+                    sym = _scaled(values, scales, symbol)
+                    if sym is not None:
+                        tensor.shape[d_idx] = sym
+                        count += 1
+        for key, value in list(node.attributes.items()):
+            if not isinstance(value, int) or isinstance(value, bool):
+                continue
+            sym = _scaled([p.attributes.get(key) for p in peers], scales, symbol)
+            if sym is not None:
+                node.attributes[key] = sym
+                count += 1
     return count
 
 
@@ -808,6 +966,52 @@ def _used_symbols(graph: SimGraph) -> dict[str, str]:
         for text in texts:
             names.update(x for x in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text) if x in known)
     return {k: k for k in sorted(names)}
+
+
+# --------------------------------------------------------------------------- #
+# Phase of a forward                                                          #
+# --------------------------------------------------------------------------- #
+PHASES = ("prefill", "decode", "unknown")
+
+
+def _logit_rows(node: SimNode) -> int | None:
+    tensors = node.outputs or node.inputs
+    if not tensors or not tensors[0].shape:
+        return None
+    first = tensors[0].shape[0]
+    return first if isinstance(first, int) and not isinstance(first, bool) else None
+
+
+def lm_head_rows(graph: SimGraph) -> list[int]:
+    """Concrete row counts of the ``lm_head`` outputs: positions whose logits are computed.
+
+    The output is used, not the input: a vocabulary projection may receive
+    every token's hidden state and select the sampled positions itself.
+    """
+    rows = (_logit_rows(n) for n in graph.nodes if n.op_type is OpType.LM_HEAD)
+    return [r for r in rows if r is not None]
+
+
+def forward_phase(graph: SimGraph, scale: int | None, *, decode_max_tokens: int | None = None) -> str:
+    """``prefill``, ``decode`` or ``unknown`` for one stitched (concrete) forward of ``scale`` tokens.
+
+    Serving runtimes compute logits for one position per sequence, so a
+    forward whose ``lm_head`` sees fewer rows than tokens processes several
+    tokens of some sequence: ``prefill`` (an extend step; it may also carry
+    decode tokens when the runtime mixes them).  Equal counts mean one token
+    per sequence: ``decode``.  When the captured graph has no ``lm_head``
+    (logits computed outside the compiled forward), ``decode_max_tokens`` --
+    the most sequences the workload decodes at once -- separates the two;
+    without it the phase is ``unknown``.
+    """
+    if scale is None:
+        return "unknown"
+    rows = lm_head_rows(graph)
+    if rows:
+        return "prefill" if max(rows) < scale else "decode"
+    if decode_max_tokens is not None:
+        return "decode" if scale <= decode_max_tokens else "prefill"
+    return "unknown"
 
 
 # --------------------------------------------------------------------------- #
@@ -829,12 +1033,16 @@ def build_model_graph(
     source_frontend: str,
     fold: bool = True,
     fold_min_block_size: int = 4,
+    decode_max_tokens: int | None = None,
 ) -> ModelGraphResult:
     """Stitch, symbolize and fold a capture into one model graph plus a report.
 
     Each distinct fragment sequence is stitched once.  Stitched forwards are
     grouped by structure; the group with the most compiled sizes is the model
     graph (its sizes are symbolized), the others are listed in the report.
+    Every forward is labelled with its phase (:func:`forward_phase`, see
+    ``decode_max_tokens``); ``phases`` lists the token counts seen per phase and
+    ``model_graph_phases`` the phases the model graph was built from.
     """
     report: dict[str, Any] = {"forwards": [], "errors": [], "warnings": []}
     stitched: dict[tuple[Any, ...], StitchedForward] = {}
@@ -848,22 +1056,39 @@ def build_model_graph(
                                            source_frontend=source_frontend)
         except Exception as exc:  # noqa: BLE001 - a bad forward must not hide the others
             report["errors"].append(f"forward of {len(calls)} calls: {type(exc).__name__}: {exc}")
-    report["forwards"] = [s.stats() for s in stitched.values()]
+    phase_of = {sig: forward_phase(s.graph, s.scale, decode_max_tokens=decode_max_tokens)
+                for sig, s in stitched.items()}
+    report["forwards"] = [{**s.stats(), "phase": phase_of[sig]} for sig, s in stitched.items()]
+    phases: dict[str, set[int]] = {}
+    for sig, s in stitched.items():
+        if s.scale is not None:
+            phases.setdefault(phase_of[sig], set()).add(s.scale)
+    report["phases"] = {k: sorted(v) for k, v in sorted(phases.items())}
     groups: dict[tuple[Any, ...], dict[int, StitchedForward]] = {}
-    for s in stitched.values():
+    group_phases: dict[tuple[Any, ...], set[str]] = {}
+    for sig, s in stitched.items():
         if s.scale is None:
             continue
-        groups.setdefault(_structure(s.graph), {}).setdefault(s.scale, s)
+        key = _structure(s.graph)
+        groups.setdefault(key, {}).setdefault(s.scale, s)
+        group_phases.setdefault(key, set()).add(phase_of[sig])
     if not groups:
         report["errors"].append("no stitchable forward recorded")
         return ModelGraphResult(None, None, report)
     ranked = sorted(groups.values(), key=lambda g: (len(g), max(len(s.graph.nodes) for s in g.values())), reverse=True)
     main = ranked[0]
+    main_key = next(k for k, g in groups.items() if g is main)
+    report["model_graph_phases"] = sorted(group_phases[main_key])
     report["other_structures"] = [sorted(g) for g in ranked[1:]]
+    report["other_structure_phases"] = [
+        sorted(group_phases[k]) for g in ranked[1:] for k, v in groups.items() if v is g
+    ]
     report["compiled_token_counts"] = sorted(main)
     graph, warnings = symbolize_variants({k: s.graph for k, s in main.items()})
     report["warnings"].extend(warnings)
-    report["lm_head_rows_rebound"] = rebind_lm_head_rows(graph)
+    report["lm_head_values_symbolized"] = symbolize_lm_head_rows(graph, [main[k].graph for k in sorted(main)])
+    report["lm_head_rows_rebound"] = rebind_lm_head_rows(
+        graph, inputs="prefill" not in report["model_graph_phases"])
     graph.graph_id = graph_id
     graph.model_name = model_name or graph_id
     graph.symbolic_dims = _used_symbols(graph)
@@ -962,18 +1187,24 @@ __all__ = [
     "FragmentSpec",
     "ModelGraphResult",
     "OutputSpec",
+    "PHASES",
     "PLACEHOLDER_KINDS",
     "PlaceholderSpec",
     "StitchedForward",
     "TOKEN_SYMBOL",
     "TensorRef",
+    "bind_value",
     "build_model_graph",
+    "call_symbol_binding",
     "compare_summaries",
+    "forward_phase",
     "forward_scale",
     "graph_summary",
     "is_stack_source",
+    "lm_head_rows",
     "rebind_lm_head_rows",
     "split_forwards",
     "stitch_forward",
+    "symbolize_lm_head_rows",
     "symbolize_variants",
 ]
