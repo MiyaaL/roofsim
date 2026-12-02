@@ -138,7 +138,7 @@ class GraphBreakStitchTest(unittest.TestCase):
             graph = SimGraph.load(Path(tmp) / MODEL_GRAPH_NAME)
             flat = SimGraph.load(Path(tmp) / MODEL_UNFOLDED_NAME)
         self.assertEqual(graph.validate(), [])
-        self.assertEqual(graph.source_frontend, "sglang_runtime_hook")
+        self.assertEqual(graph.source_frontend, "generic_runtime_hook")  # no framework= -> "generic"
         self.assertEqual([g.repeat for g in graph.layer_groups], [LAYERS])
         self.assertEqual(sorted(graph.symbolic_dims), ["B", "S_ctx", "S_new"])
         attn = [n for n in graph.nodes if n.op_type is OpType.ATTENTION]

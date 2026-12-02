@@ -1,0 +1,11 @@
+{
+  "pack": "roofsim",
+  "framework": "roofsim",
+  "load_order": 30,
+  "description": "RoofSim capture stub ops (roofsim.frontends.capture_ops).",
+  "rules": [
+    {"pattern": "roofsim_capture::attention", "canonical_op": "attention", "attribute_extractor": "capture_attention_stub"},
+    {"pattern": "roofsim_capture::moe_router", "canonical_op": "moe_router", "attribute_extractor": "moe_router"},
+    {"pattern": "roofsim_capture::moe_experts", "canonical_op": "moe_fused", "attribute_extractor": "moe_experts"}
+  ]
+}

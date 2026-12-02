@@ -1,0 +1,105 @@
+{
+  "pack": "vllm",
+  "framework": "vllm",
+  "load_order": 10,
+  "description": "vLLM custom ops (vllm:: / _C:: namespaces) and generic vllm.model_executor.layers module classes.",
+  "rules": [
+    {"canonical_op": "attention", "patterns": [
+      "vllm::unified_attention", "vllm::unified_attention_with_output", "vllm::paged_attention_v1",
+      "vllm::paged_attention_v2", "vllm::flash_attn_varlen_func", "vllm::mla_decode",
+      "vllm::merge_attn_states"
+    ]},
+    {"canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "patterns": [
+      "vllm::rms_norm", "vllm::fused_add_rms_norm", "vllm::layer_norm",
+      "vllm::rms_norm_static_fp8_quant", "vllm::fused_add_rms_norm_static_fp8_quant"
+    ]},
+    {"canonical_op": "activation", "attribute_extractor": "activation_kind", "patterns": [
+      "vllm::silu_and_mul", "vllm::mul_and_silu", "vllm::gelu_and_mul", "vllm::gelu_tanh_and_mul",
+      "vllm::fatrelu_and_mul", "vllm::gelu_new", "vllm::gelu_fast", "vllm::gelu_quick"
+    ]},
+    {"canonical_op": "elementwise", "attribute_extractor": "elementwise_kind", "patterns": [
+      "vllm::rotary_embedding", "vllm::batched_rotary_embedding", "vllm::scaled_fp8_quant",
+      "vllm::static_scaled_fp8_quant", "vllm::dynamic_scaled_fp8_quant",
+      "vllm::dynamic_per_token_scaled_fp8_quant", "vllm::static_scaled_int8_quant",
+      "vllm::dynamic_scaled_int8_quant", "vllm::reshape_and_cache",
+      "vllm::reshape_and_cache_flash", "vllm::concat_and_cache_mla"
+    ]},
+    {"canonical_op": "gemm", "patterns": [
+      "vllm::cutlass_scaled_mm", "vllm::cutlass_scaled_mm_azp", "vllm::gptq_gemm",
+      "vllm::gptq_marlin_gemm", "vllm::marlin_gemm", "vllm::awq_gemm", "vllm::fp8_marlin_gemm",
+      "vllm::machete_mm", "vllm::cutlass_scaled_fp4_mm", "vllm::wvSplitK"
+    ]},
+    {"canonical_op": "moe_router", "patterns": [
+      "vllm::topk_softmax", "vllm::moe_align_block_size", "vllm::grouped_topk", "vllm::moe_sum"
+    ]},
+    {"canonical_op": "moe_fused", "patterns": [
+      "vllm::moe_forward", "vllm::moe_forward_shared", "vllm::fused_moe", "vllm::fused_experts",
+      "vllm::inplace_fused_experts", "vllm::outplace_fused_experts"
+    ]},
+    {"canonical_op": "collective", "default_attributes": {"collective_kind": "all_reduce"}, "patterns": [
+      "vllm::all_reduce", "vllm::outplace_all_reduce", "vllm::inplace_all_reduce"
+    ]},
+    {"pattern": "vllm::all_gather", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_gather"}},
+    {"pattern": "vllm::reduce_scatter", "canonical_op": "collective", "default_attributes": {"collective_kind": "reduce_scatter"}},
+    {"canonical_op": "attention", "patterns": [
+      "_C::unified_attention", "_C::unified_attention_with_output", "_C::paged_attention_v1",
+      "_C::paged_attention_v2", "_C::flash_attn_varlen_func", "_C::mla_decode",
+      "_C::merge_attn_states"
+    ]},
+    {"canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "patterns": [
+      "_C::rms_norm", "_C::fused_add_rms_norm", "_C::layer_norm", "_C::rms_norm_static_fp8_quant",
+      "_C::fused_add_rms_norm_static_fp8_quant"
+    ]},
+    {"canonical_op": "activation", "attribute_extractor": "activation_kind", "patterns": [
+      "_C::silu_and_mul", "_C::mul_and_silu", "_C::gelu_and_mul", "_C::gelu_tanh_and_mul",
+      "_C::fatrelu_and_mul", "_C::gelu_new", "_C::gelu_fast", "_C::gelu_quick"
+    ]},
+    {"canonical_op": "elementwise", "attribute_extractor": "elementwise_kind", "patterns": [
+      "_C::rotary_embedding", "_C::batched_rotary_embedding", "_C::scaled_fp8_quant",
+      "_C::static_scaled_fp8_quant", "_C::dynamic_scaled_fp8_quant",
+      "_C::dynamic_per_token_scaled_fp8_quant", "_C::static_scaled_int8_quant",
+      "_C::dynamic_scaled_int8_quant", "_C::reshape_and_cache", "_C::reshape_and_cache_flash",
+      "_C::concat_and_cache_mla"
+    ]},
+    {"canonical_op": "gemm", "patterns": [
+      "_C::cutlass_scaled_mm", "_C::cutlass_scaled_mm_azp", "_C::gptq_gemm",
+      "_C::gptq_marlin_gemm", "_C::marlin_gemm", "_C::awq_gemm", "_C::fp8_marlin_gemm",
+      "_C::machete_mm", "_C::cutlass_scaled_fp4_mm", "_C::wvSplitK"
+    ]},
+    {"canonical_op": "moe_router", "patterns": [
+      "_C::topk_softmax", "_C::moe_align_block_size", "_C::grouped_topk", "_C::moe_sum"
+    ]},
+    {"canonical_op": "moe_fused", "patterns": [
+      "_C::moe_forward", "_C::moe_forward_shared", "_C::fused_moe", "_C::fused_experts",
+      "_C::inplace_fused_experts", "_C::outplace_fused_experts"
+    ]},
+    {"canonical_op": "collective", "default_attributes": {"collective_kind": "all_reduce"}, "patterns": [
+      "_C::all_reduce", "_C::outplace_all_reduce", "_C::inplace_all_reduce"
+    ]},
+    {"pattern": "_C::all_gather", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_gather"}},
+    {"pattern": "_C::reduce_scatter", "canonical_op": "collective", "default_attributes": {"collective_kind": "reduce_scatter"}},
+    {"pattern": "vllm::*_wrapper", "match": "glob", "canonical_op": "attention", "attribute_extractor": "attention_bshd"},
+    {"match": "glob", "canonical_op": "gemm", "patterns": [
+      "vllm::*_mm", "vllm::*gemm*"
+    ]},
+    {"pattern": "vllm::*attention*", "match": "glob", "canonical_op": "attention"},
+    {"pattern": "vllm::*all_reduce*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_reduce"}},
+    {"pattern": "vllm::*moe*", "match": "glob", "canonical_op": "moe_fused"},
+    {"pattern": "module::vllm.model_executor.layers.layernorm.*RMSNorm", "match": "glob", "canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "prologue_op": "elementwise"},
+    {"pattern": "module::vllm.model_executor.layers.layernorm.LayerNorm", "canonical_op": "norm", "default_attributes": {"norm_kind": "layernorm"}, "prologue_op": "elementwise"},
+    {"pattern": "module::vllm.model_executor.layers.rotary_embedding.*RotaryEmbedding", "match": "glob", "canonical_op": "elementwise", "default_attributes": {"elementwise_kind": "rope"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.SiluAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "silu_and_mul"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.MulAndSilu", "canonical_op": "activation", "default_attributes": {"activation_kind": "mul_and_silu"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.GeluAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu_and_mul"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.SituAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "situ_and_mul"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.FatreluAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "fatrelu_and_mul"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.GELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.GELUTanh", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu_tanh"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.NewGELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.FastGELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu_fast"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.QuickGELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "quick_gelu"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.ReLUSquaredActivation", "canonical_op": "activation", "default_attributes": {"activation_kind": "relu2"}},
+    {"pattern": "module::vllm.model_executor.layers.activation.XIELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "xielu"}},
+    {"pattern": "module::vllm.model_executor.layers.logits_processor.LogitsProcessor", "canonical_op": "lm_head", "attribute_extractor": "lm_head"}
+  ]
+}
