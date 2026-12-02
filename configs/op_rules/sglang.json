@@ -1,0 +1,69 @@
+{
+  "pack": "sglang",
+  "framework": "sglang",
+  "load_order": 20,
+  "description": "SGLang custom ops (sglang:: / sgl_kernel:: namespaces), generic sglang.srt.layers module classes, and the DeepGEMM kernels SGLang dispatches to (deep_gemm::).",
+  "rules": [
+    {"match": "glob", "canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "patterns": [
+      "sglang::*rmsnorm*", "sglang::*qknorm*"
+    ]},
+    {"pattern": "sglang::*gemm_swiglu*", "match": "glob", "canonical_op": "gemm", "default_attributes": {"fused_activation": "silu_and_mul"}},
+    {"pattern": "sglang::*_and_mul", "match": "glob", "canonical_op": "activation", "attribute_extractor": "activation_kind"},
+    {"pattern": "sglang::*attention*", "match": "glob", "canonical_op": "attention"},
+    {"pattern": "sglang::*mla*", "match": "glob", "canonical_op": "attention", "default_attributes": {"attention_kind": "mla"}},
+    {"pattern": "sglang::*rope*", "match": "glob", "canonical_op": "elementwise", "default_attributes": {"elementwise_kind": "rope"}},
+    {"pattern": "sglang::*quant*", "match": "glob", "canonical_op": "elementwise", "default_attributes": {"elementwise_kind": "quantize"}},
+    {"match": "glob", "canonical_op": "gemm", "patterns": [
+      "sglang::*_mm", "sglang::*gemm*"
+    ]},
+    {"pattern": "sglang::*grouped*gemm*", "match": "glob", "canonical_op": "grouped_gemm"},
+    {"pattern": "sglang::*fused_experts*", "match": "glob", "canonical_op": "moe_fused"},
+    {"pattern": "sglang::*topk*", "match": "glob", "canonical_op": "moe_router"},
+    {"pattern": "sglang::moe_align_block_size", "canonical_op": "moe_router"},
+    {"pattern": "sglang::*all_reduce*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_reduce"}},
+    {"pattern": "sglang::*all_gather*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_gather"}},
+    {"pattern": "sglang::*reduce_scatter*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "reduce_scatter"}},
+    {"pattern": "sglang::*all_to_all*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_to_all"}},
+    {"match": "glob", "canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "patterns": [
+      "sgl_kernel::*rmsnorm*", "sgl_kernel::*qknorm*"
+    ]},
+    {"pattern": "sgl_kernel::*gemm_swiglu*", "match": "glob", "canonical_op": "gemm", "default_attributes": {"fused_activation": "silu_and_mul"}},
+    {"pattern": "sgl_kernel::*_and_mul", "match": "glob", "canonical_op": "activation", "attribute_extractor": "activation_kind"},
+    {"pattern": "sgl_kernel::*attention*", "match": "glob", "canonical_op": "attention"},
+    {"pattern": "sgl_kernel::*mla*", "match": "glob", "canonical_op": "attention", "default_attributes": {"attention_kind": "mla"}},
+    {"pattern": "sgl_kernel::*rope*", "match": "glob", "canonical_op": "elementwise", "default_attributes": {"elementwise_kind": "rope"}},
+    {"pattern": "sgl_kernel::*quant*", "match": "glob", "canonical_op": "elementwise", "default_attributes": {"elementwise_kind": "quantize"}},
+    {"match": "glob", "canonical_op": "gemm", "patterns": [
+      "sgl_kernel::*_mm", "sgl_kernel::*gemm*"
+    ]},
+    {"pattern": "sgl_kernel::*grouped*gemm*", "match": "glob", "canonical_op": "grouped_gemm"},
+    {"pattern": "sgl_kernel::*fused_experts*", "match": "glob", "canonical_op": "moe_fused"},
+    {"pattern": "sgl_kernel::*topk*", "match": "glob", "canonical_op": "moe_router"},
+    {"pattern": "sgl_kernel::moe_align_block_size", "canonical_op": "moe_router"},
+    {"pattern": "sgl_kernel::*all_reduce*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_reduce"}},
+    {"pattern": "sgl_kernel::*all_gather*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_gather"}},
+    {"pattern": "sgl_kernel::*reduce_scatter*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "reduce_scatter"}},
+    {"pattern": "sgl_kernel::*all_to_all*", "match": "glob", "canonical_op": "collective", "default_attributes": {"collective_kind": "all_to_all"}},
+    {"skip": true, "patterns": [
+      "sglang::store_cache", "sglang::set_kv_buffer"
+    ]},
+    {"pattern": "module::sglang.srt.layers.layernorm.*RMSNorm", "match": "glob", "canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "prologue_op": "elementwise"},
+    {"pattern": "module::sglang.srt.layers.layernorm.RMSNormWithoutScale", "canonical_op": "norm", "default_attributes": {"norm_kind": "rmsnorm"}, "prologue_op": "elementwise"},
+    {"pattern": "module::sglang.srt.layers.layernorm.LayerNorm", "canonical_op": "norm", "default_attributes": {"norm_kind": "layernorm"}, "prologue_op": "elementwise"},
+    {"pattern": "module::sglang.srt.layers.rotary_embedding.*RotaryEmbedding", "match": "glob", "canonical_op": "elementwise", "default_attributes": {"elementwise_kind": "rope"}},
+    {"pattern": "module::sglang.srt.layers.activation.SiluAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "silu_and_mul"}},
+    {"pattern": "module::sglang.srt.layers.activation.GeluAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu_and_mul"}},
+    {"pattern": "module::sglang.srt.layers.activation.SituAndMul", "canonical_op": "activation", "default_attributes": {"activation_kind": "situ_and_mul"}},
+    {"pattern": "module::sglang.srt.layers.activation.NewGELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "gelu"}},
+    {"pattern": "module::sglang.srt.layers.activation.QuickGELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "quick_gelu"}},
+    {"pattern": "module::sglang.srt.layers.activation.ReLU2", "canonical_op": "activation", "default_attributes": {"activation_kind": "relu2"}},
+    {"pattern": "module::sglang.srt.layers.activation.XIELU", "canonical_op": "activation", "default_attributes": {"activation_kind": "xielu"}},
+    {"pattern": "module::sglang.srt.layers.moe.topk.TopK", "canonical_op": "moe_router", "attribute_extractor": "moe_router"},
+    {"pattern": "module::sglang.srt.layers.logits_processor.LogitsProcessor", "canonical_op": "lm_head", "attribute_extractor": "lm_head"},
+    {"pattern": "module::sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE", "canonical_op": "moe_fused", "attribute_extractor": "moe_experts"},
+    {"pattern": "deep_gemm::*", "match": "glob", "canonical_op": "gemm"},
+    {"pattern": "deep_gemm::*grouped*", "match": "glob", "canonical_op": "grouped_gemm"},
+    {"pattern": "deep_gemm::*attention*", "match": "glob", "canonical_op": "attention"},
+    {"pattern": "deep_gemm::*mqa_logits*", "match": "glob", "canonical_op": "sparse_indexer"}
+  ]
+}

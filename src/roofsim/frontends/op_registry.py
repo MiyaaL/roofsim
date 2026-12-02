@@ -1,9 +1,26 @@
-"""Pluggable Canonical Op Registry for aten, vLLM, SGLang, and custom JSON rules.
+"""Pluggable Canonical Op Registry fed by JSON rule packs.
 
 The registry maps framework-specific operator names (``aten::linear``,
 ``vllm::unified_attention``, ``deep_gemm::m_grouped_gemm_fp8`` ...) onto the
 canonical :class:`~roofsim.ir.simgraph.OpType` vocabulary.  It is pure standard
 library Python: importing this module never imports PyTorch.
+
+Rule packs
+----------
+All mapping knowledge is data.  The bundled packs live in ``configs/op_rules/``
+(a wheel installs them under ``<prefix>/share/roofsim/configs/op_rules``): one
+file per framework / kernel library plus a neutral ``aten`` pack.  A pack is a
+JSON document ``{"pack": <name == file stem>, "framework": ..., "load_order":
+<int>, "description": ..., "rules": [...]}``; :func:`default_registry` loads
+every bundled pack in ``(load_order, name)`` order, or the packs named in
+``packs=`` (bundled names or paths to any pack / rule file).  Adding a
+framework, kernel library or model family is adding a pack -- no Python change.
+
+A rule entry has ``pattern`` (or ``patterns``: a list expanded into one rule per
+pattern, in order), ``match``, ``canonical_op``, ``framework`` (default: the
+document's), ``default_attributes``, ``skip``, ``prologue_op`` and
+``attribute_extractor``: the **name** of a generic extractor from
+:mod:`roofsim.frontends.attribute_extractors`.
 
 Matching semantics
 ------------------
@@ -38,12 +55,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from roofsim.bundled import bundled_config_dir
+from roofsim.frontends.attribute_extractors import attribute_extractor_name, get_attribute_extractor
 from roofsim.ir.simgraph import OpType
 
 MATCH_KINDS = ("exact", "glob", "regex")
 _RULE_KEYS = {
     "pattern", "match", "canonical_op", "framework", "default_attributes", "skip", "prologue_op",
+    "attribute_extractor",
 }
+#: Directory name of the bundled rule packs (``configs/op_rules``).
+OP_RULES_DIRNAME = "op_rules"
+_PACK_KEYS = {"pack", "framework", "load_order", "description", "rules"}
 _GLOB_WILDCARDS = frozenset("*?[]")
 
 
@@ -66,6 +89,9 @@ class OpMappingRule:
     through to its consumers.  ``attribute_extractor`` receives a frontend
     specific context object (for FX capture an ``FxOpContext``) and returns
     extra ``SimNode.attributes``; ``default_attributes`` are applied first.
+    ``attribute_extractor`` may be given as the registered name of a generic
+    extractor (see :mod:`roofsim.frontends.attribute_extractors`); the name is
+    kept in ``extractor_name`` and serialised by :meth:`to_dict`.
 
     Patterns starting with ``module::`` name a module class
     (``module::<python.module>.<Class>``); FX capture collapses every call of
@@ -78,11 +104,12 @@ class OpMappingRule:
     target_pattern: str
     canonical_op: OpType = OpType.CUSTOM
     framework: str = "generic"
-    attribute_extractor: Callable[[Any], dict[str, Any]] | None = None
+    attribute_extractor: Callable[[Any], dict[str, Any]] | str | None = None
     default_attributes: dict[str, Any] = field(default_factory=dict)
     match: str = "exact"
     skip: bool = False
     prologue_op: OpType | None = None
+    extractor_name: str | None = field(default=None, init=False, compare=False)
     _compiled: re.Pattern[str] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -91,6 +118,14 @@ class OpMappingRule:
         if self.match not in MATCH_KINDS:
             raise ValueError(f"Rule match kind must be one of {MATCH_KINDS}, got {self.match!r}")
         self.canonical_op = _coerce_op_type(self.canonical_op)
+        if isinstance(self.attribute_extractor, str):
+            self.extractor_name = self.attribute_extractor
+            self.attribute_extractor = get_attribute_extractor(self.attribute_extractor)
+        elif self.attribute_extractor is not None:
+            if not callable(self.attribute_extractor):
+                raise ValueError(f"attribute_extractor must be callable or a registered name, "
+                                 f"got {self.attribute_extractor!r}")
+            self.extractor_name = attribute_extractor_name(self.attribute_extractor)
         if not isinstance(self.default_attributes, dict):
             raise ValueError("default_attributes must be a dict")
         if not isinstance(self.skip, bool):
@@ -131,6 +166,8 @@ class OpMappingRule:
             "canonical_op": self.canonical_op.value,
             "framework": self.framework,
         }
+        if self.extractor_name is not None:
+            out["attribute_extractor"] = self.extractor_name
         if self.default_attributes:
             out["default_attributes"] = dict(self.default_attributes)
         if self.skip:
@@ -154,6 +191,9 @@ class OpMappingRule:
             raise ValueError(f"Rule {data['pattern']!r}: default_attributes must be an object")
         if "canonical_op" not in data and not skip:
             raise ValueError(f"Rule {data['pattern']!r} is missing 'canonical_op' (required unless skip=true)")
+        extractor = data.get("attribute_extractor")
+        if extractor is not None and not isinstance(extractor, str):
+            raise ValueError(f"Rule {data['pattern']!r}: attribute_extractor must be an extractor name")
         return cls(
             target_pattern=data["pattern"],
             canonical_op=_coerce_op_type(data.get("canonical_op", OpType.CUSTOM.value)),
@@ -162,11 +202,82 @@ class OpMappingRule:
             match=str(data.get("match", "exact")),
             skip=skip,
             prologue_op=data.get("prologue_op"),
+            attribute_extractor=extractor,
         )
 
 
+def _expand_entries(entries: Sequence[Any]) -> list[Any]:
+    """Expand ``{"patterns": [...], ...}`` entries into one entry per pattern (order kept)."""
+    out: list[Any] = []
+    for entry in entries:
+        if isinstance(entry, Mapping) and "patterns" in entry:
+            patterns = entry["patterns"]
+            if "pattern" in entry:
+                raise ValueError("Rule entry has both 'pattern' and 'patterns'")
+            if not isinstance(patterns, list) or not patterns:
+                raise ValueError(f"Rule entry 'patterns' must be a non-empty list, got {patterns!r}")
+            rest = {k: v for k, v in entry.items() if k != "patterns"}
+            out.extend({"pattern": pattern, **rest} for pattern in patterns)
+        else:
+            out.append(entry)
+    return out
+
+
+def bundled_op_rules_dir(
+    *, source_root: str | Path | None = None, prefixes: Iterable[str | Path] | None = None
+) -> Path | None:
+    """Bundled rule-pack directory: source checkout first, then an installed wheel."""
+    return bundled_config_dir(OP_RULES_DIRNAME, source_root=source_root, prefixes=prefixes)
+
+
+def _read_pack(path: Path) -> dict[str, Any] | None:
+    """The pack document at ``path``, or ``None`` for a plain rule file (no ``"pack"`` key)."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, Mapping) or "pack" not in doc:
+        return None
+    unknown = set(doc) - _PACK_KEYS
+    if unknown:
+        raise ValueError(f"{path}: unknown rule-pack keys {sorted(unknown)}; allowed: {sorted(_PACK_KEYS)}")
+    if doc["pack"] != path.stem:
+        raise ValueError(f"{path}: pack name {doc['pack']!r} must equal the file stem {path.stem!r}")
+    order = doc.get("load_order", 0)
+    if not isinstance(order, int) or isinstance(order, bool):
+        raise ValueError(f"{path}: load_order must be an integer, got {order!r}")
+    return dict(doc)
+
+
+def bundled_rule_packs(directory: str | Path | None = None) -> dict[str, Path]:
+    """Rule packs in ``directory`` (default: the bundled one), name -> path, in load order.
+
+    A pack is a ``*.json`` file with a top-level ``"pack"`` key; other JSON files
+    (plain rule files such as examples) are ignored.  Order is ``(load_order, name)``.
+    """
+    root = Path(directory) if directory is not None else bundled_op_rules_dir()
+    if root is None:
+        return {}
+    found: list[tuple[int, str, Path]] = []
+    for path in sorted(root.glob("*.json")):
+        doc = _read_pack(path)
+        if doc is not None:
+            found.append((doc.get("load_order", 0), path.stem, path))
+    return {name: path for _, name, path in sorted(found)}
+
+
+def _pack_path(pack: str | Path, available: Mapping[str, Path] | None, directory: str | Path | None) -> Path:
+    """File of ``pack``: an existing ``*.json`` path, else a pack name in ``available``."""
+    path = Path(pack)
+    if path.suffix == ".json" and path.is_file():
+        return path
+    if available is None:
+        available = bundled_rule_packs(directory)
+    try:
+        return available[str(pack)]
+    except KeyError:
+        raise ValueError(f"Unknown rule pack {str(pack)!r}; available: {sorted(available)}") from None
+
+
 class CanonicalOpRegistry:
-    """Maps framework-specific ops (aten/vllm/sglang/custom) to canonical SimGraph ops."""
+    """Maps framework-specific ops to canonical SimGraph ops, from JSON rule packs."""
 
     def __init__(self, rules: Iterable[OpMappingRule] | None = None) -> None:
         self._rules: dict[tuple[str, str], OpMappingRule] = {}
@@ -191,17 +302,20 @@ class CanonicalOpRegistry:
         for rule in rules:
             self.register(rule)
 
-    def load_builtin(self, name: str) -> CanonicalOpRegistry:
-        """Register one built-in rule set (``"aten"``, ``"vllm"``, ``"sglang"`` or ``"roofsim"``)."""
-        from roofsim.frontends._builtin_rules import builtin_rule_set
-
-        self.register_many(builtin_rule_set(name))
+    def load_pack(self, pack: str | Path, *, directory: str | Path | None = None) -> CanonicalOpRegistry:
+        """Register one rule pack: a pack name from ``directory`` (default: bundled) or a file path."""
+        self.load_rules(_pack_path(pack, None, directory))
         return self
+
+    def load_builtin(self, name: str) -> CanonicalOpRegistry:
+        """Register one bundled rule pack by name (alias of :meth:`load_pack`)."""
+        return self.load_pack(name)
 
     def load_rules(self, source: str | Path | Mapping[str, Any] | Sequence[Any]) -> int:
         """Load rules from a JSON file path, a parsed dict or a list of entries.
 
-        Accepted documents: ``[{...}, ...]`` or ``{"framework": "...", "rules": [...]}``.
+        Accepted documents: ``[{...}, ...]``, ``{"framework": "...", "rules": [...]}``
+        or a rule pack (see the module docstring); ``patterns`` entries are expanded.
         Every entry is validated before any rule is registered, so an invalid
         file leaves the registry untouched.  Returns the number of rules loaded.
         """
@@ -218,7 +332,9 @@ class CanonicalOpRegistry:
             entries = doc
         else:
             raise ValueError(f"Unsupported rule document type: {type(doc).__name__}")
-        parsed = [OpMappingRule.from_dict(e, default_framework=default_framework) for e in entries]
+        parsed = [
+            OpMappingRule.from_dict(e, default_framework=default_framework) for e in _expand_entries(entries)
+        ]
         self.register_many(parsed)
         return len(parsed)
 
@@ -281,11 +397,22 @@ class CanonicalOpRegistry:
         return isinstance(name, str) and self.resolve(name) is not None
 
 
-def default_registry(frameworks: Iterable[str] | None = None) -> CanonicalOpRegistry:
-    """Return a registry populated with built-in rule sets (default: all of them)."""
-    from roofsim.frontends._builtin_rules import BUILTIN_RULE_SETS
+def default_registry(
+    packs: Iterable[str | Path] | None = None, *, rules_dir: str | Path | None = None
+) -> CanonicalOpRegistry:
+    """Return a registry populated from rule packs.
 
+    ``packs`` are pack names in ``rules_dir`` (default: the bundled
+    ``configs/op_rules``) or paths to pack / rule files, loaded in the given
+    order (later packs win ties).  Default: every pack in ``rules_dir``.
+    """
+    available = bundled_rule_packs(rules_dir)
+    if packs is None:
+        if not available:
+            where = rules_dir if rules_dir is not None else f"configs/{OP_RULES_DIRNAME}"
+            raise RuntimeError(f"No op-rule packs found in {where}; is RoofSim's data installed?")
+        packs = list(available)
     registry = CanonicalOpRegistry()
-    for name in frameworks if frameworks is not None else BUILTIN_RULE_SETS:
-        registry.load_builtin(name)
+    for pack in packs:
+        registry.load_rules(_pack_path(pack, available, rules_dir))
     return registry

@@ -241,13 +241,19 @@ class RoofSimCaptureBackend:
 
     Backends of one process writing to the same ``output_dir`` share subgraph
     numbering, the manifest and the call log.
+
+    ``framework`` is a free string naming the runtime the hook is attached to
+    (e.g. ``"vllm"``); it is recorded in the manifest, prefixes the subgraph
+    file names and yields ``source_frontend = "<framework>_runtime_hook"``.
+    There is no framework default: omitted, it is ``"generic"``.  It does not
+    select op rules -- pass ``registry=`` for that (default: every bundled pack).
     """
 
     def __init__(
         self,
         output_dir: str | Path,
         *,
-        framework: str = "sglang",
+        framework: str = "generic",
         fallback_backend: Callable[..., Any] | None = None,
         registry: CanonicalOpRegistry | None = None,
         fold_layers: bool = False,
@@ -399,7 +405,7 @@ class RoofSimCaptureBackend:
 def make_roofsim_compile_backend(
     output_dir: str | Path,
     *,
-    framework: str = "sglang",
+    framework: str = "generic",
     fallback_backend: Callable[..., Any] | None = None,
     registry: CanonicalOpRegistry | None = None,
     fold_layers: bool = False,

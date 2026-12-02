@@ -80,22 +80,9 @@ FORBIDDEN_WORDS: dict[str, str] = {
 # When you remove the last occurrence of a word from a file, delete its entry.
 # Never add an entry without an open issue that removes it.
 # --------------------------------------------------------------------------- #
-_RULES = "src/roofsim/frontends/_builtin_rules.py"
-_HOOK = "src/roofsim/frontends/runtime_hook.py"
-
-ALLOWLIST: dict[tuple[str, str], str] = {
-    # Framework / kernel / model op rules as Python data -> JSON rule packs.
-    (_RULES, "vllm"): "#57",
-    (_RULES, "sglang"): "#57",
-    (_RULES, "deepgemm"): "#57",
-    (_RULES, "flashattn"): "#57",
-    (_RULES, "cutlass"): "#57",
-    (_RULES, "marlin"): "#57",
-    (_RULES, "machete"): "#57",
-    (_RULES, "triton"): "#57",
-    # framework="sglang" default (the _SOURCE_FRONTENDS table went with #66).
-    (_HOOK, "sglang"): "#57",
-}
+# Empty since #57 moved the op-rule tables to configs/op_rules/*.json and
+# dropped the runtime hook's framework default.
+ALLOWLIST: dict[tuple[str, str], str] = {}
 
 _SUBWORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _MAX_RUN = 3

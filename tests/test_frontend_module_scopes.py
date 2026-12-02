@@ -13,7 +13,7 @@ for _p in (str(ROOT / "src"), str(ROOT / "tests"), str(ROOT / "tests" / "model_s
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from roofsim.frontends._builtin_rules import (  # noqa: E402
+from roofsim.frontends.attribute_extractors import (  # noqa: E402
     _capture_attention_attrs,
     _conv_attrs,
     _experts_attrs,
