@@ -421,6 +421,153 @@ def make_roofsim_compile_backend(
 
 
 # --------------------------------------------------------------------------- #
+# Observing uncompiled forwards                                               #
+# --------------------------------------------------------------------------- #
+OBSERVED_ATTR = "_roofsim_observed_forward"
+
+
+def compiled_module(target: Any) -> Any:
+    """The ``torch.nn.Module`` whose forward a ``torch.compile`` target runs, or ``None``.
+
+    ``target`` may be the module itself, its bound ``forward`` or any chain of
+    ``functools.wraps`` wrappers around it (``__wrapped__``), e.g. a
+    ``torch.no_grad()``-decorated bound method.
+    """
+    import torch
+
+    seen: set[int] = set()
+    obj = target
+    while obj is not None and id(obj) not in seen:
+        seen.add(id(obj))
+        if isinstance(obj, torch.nn.Module):
+            return obj
+        owner = getattr(obj, "__self__", None)
+        if isinstance(owner, torch.nn.Module) and getattr(obj, "__name__", None) == "forward":
+            return owner
+        obj = getattr(obj, "__wrapped__", None)
+    return None
+
+
+class EagerForwardObserver:
+    """Route a bounded number of a module's *uncompiled* forward calls through a capture compile.
+
+    A runtime may compile its model forward for one phase only (e.g. decode,
+    replayed as CUDA graphs) and run the other phase eagerly.  The observer
+    replaces the module instance's ``forward`` with a wrapper.  Each call made
+
+    * outside Dynamo tracing (the runtime's own compile still inlines the
+      original forward),
+    * outside CUDA-graph capture,
+    * after the observer is armed (``arm_file`` exists, or no ``arm_file``),
+    * while fewer than ``max_calls`` calls were observed,
+
+    runs ``compile_fn(original_forward, backend=backend, dynamic=False)``: one
+    static-shape capture per distinct input shape, exported by ``backend``
+    like any other compile.  Every other call runs the original forward
+    unchanged.  Arming after warm-up keeps synthetic warm-up batches out.
+    ``status_file``, if given, is rewritten after every observed call with
+    ``{"observed", "max_calls", "errors"}``.
+    """
+
+    def __init__(self, module: Any, backend: Callable[..., Any], *, compile_fn: Callable[..., Any],
+                 max_calls: int = 16, arm_file: str | Path | None = None,
+                 status_file: str | Path | None = None) -> None:
+        self.module = module
+        self.original = module.forward
+        self.backend = backend
+        self.compile_fn = compile_fn
+        self.max_calls = max_calls
+        self.arm_file = Path(arm_file) if arm_file is not None else None
+        self.status_file = Path(status_file) if status_file is not None else None
+        self.observed = 0
+        self.errors: list[str] = []
+        self._compiled: Callable[..., Any] | None = None
+        self._lock = threading.Lock()
+
+    def _armed(self) -> bool:
+        return self.arm_file is None or self.arm_file.exists()
+
+    def _take(self) -> bool:
+        import torch
+
+        if self.observed >= self.max_calls or torch.compiler.is_compiling():
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        if not self._armed():
+            return False
+        with self._lock:
+            if self.observed >= self.max_calls:
+                return False
+            self.observed += 1
+            return True
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        import torch
+
+        if torch.compiler.is_compiling():
+            return self.original(*args, **kwargs)
+        if not self._take():
+            return self.original(*args, **kwargs)
+        try:
+            if self._compiled is None:
+                self._compiled = self.compile_fn(self.original, backend=self.backend, dynamic=False)
+            return self._compiled(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - observation must never break the host model
+            self.errors.append(f"{type(exc).__name__}: {exc}")
+            self.observed = self.max_calls
+            return self.original(*args, **kwargs)
+        finally:
+            self._write_status()
+
+    def status(self) -> dict[str, Any]:
+        return {"observed": self.observed, "max_calls": self.max_calls, "errors": list(self.errors)}
+
+    def _write_status(self) -> None:
+        if self.status_file is None:
+            return
+        try:
+            self.status_file.parent.mkdir(parents=True, exist_ok=True)
+            self.status_file.write_text(json.dumps(self.status()) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def uninstall(self) -> None:
+        if self.module.__dict__.get("forward") is self:
+            del self.module.__dict__["forward"]
+        self.module.__dict__.pop(OBSERVED_ATTR, None)
+
+
+def observe_eager_forward(
+    target: Any,
+    backend: Callable[..., Any],
+    *,
+    compile_fn: Callable[..., Any],
+    max_calls: int = 16,
+    arm_file: str | Path | None = None,
+    status_file: str | Path | None = None,
+) -> EagerForwardObserver | None:
+    """Install an :class:`EagerForwardObserver` on the module behind a ``torch.compile`` target.
+
+    Idempotent per module instance: a runtime compiling the same forward once
+    per batch size gets one observer.  Returns ``None`` if ``target`` does not
+    run a module's forward.  ``compile_fn`` must be the real ``torch.compile``
+    (not a hook replacing it).
+    """
+    module = compiled_module(target)
+    if module is None:
+        return None
+    existing = module.__dict__.get(OBSERVED_ATTR)
+    if existing is not None:
+        return existing
+    observer = EagerForwardObserver(module, backend, compile_fn=compile_fn, max_calls=max_calls, arm_file=arm_file,
+                                    status_file=status_file)
+    module.__dict__[OBSERVED_ATTR] = observer
+    module.__dict__["forward"] = observer
+    return observer
+
+
+# --------------------------------------------------------------------------- #
 # Offline post-processing (pure Python)                                       #
 # --------------------------------------------------------------------------- #
 def load_fragments(output_dir: str | Path) -> tuple[dict[str, FragmentSpec], list[FragmentCall]]:
@@ -449,13 +596,17 @@ def stitch_capture(
     source_frontend: str | None = None,
     fold: bool = True,
     fold_min_block_size: int = 4,
+    decode_max_tokens: int | None = None,
     extra_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Stitch one capture dir into ``model.simgraph.json``; returns (and writes) the stitch report.
 
     Torch-free.  ``framework`` / ``source_frontend`` default to the values the
     hook recorded in ``manifest.json``; there is no framework fallback, so a
-    capture without a manifest needs ``framework=``.  Calls of fragments whose
+    capture without a manifest needs ``framework=``.  ``decode_max_tokens``
+    (the most sequences the workload decodes at once) labels forwards whose
+    graph has no ``lm_head`` (see :func:`~roofsim.frontends.fragment_stitch.forward_phase`).
+    Calls of fragments whose
     conversion failed are dropped (they are reported); see :mod:`roofsim.frontends.fragment_stitch` for the method.
     """
     root = Path(output_dir)
@@ -472,7 +623,7 @@ def stitch_capture(
     forwards = split_forwards(known, {k: v.frame_id for k, v in specs.items()})
     result = build_model_graph(
         specs, forwards, graph_id=f"{framework}_online_model", model_name=model_name, source_frontend=source,
-        fold=fold, fold_min_block_size=fold_min_block_size,
+        fold=fold, fold_min_block_size=fold_min_block_size, decode_max_tokens=decode_max_tokens,
     )
     report: dict[str, Any] = {
         "framework": framework,
@@ -506,14 +657,17 @@ def load_manifest(output_dir: str | Path) -> Mapping[str, Any]:
 
 __all__ = [
     "CALLS_NAME",
+    "EagerForwardObserver",
     "MANIFEST_NAME",
     "MODEL_GRAPH_NAME",
     "MODEL_UNFOLDED_NAME",
     "STITCH_REPORT_NAME",
     "RoofSimCaptureBackend",
+    "compiled_module",
     "load_fragments",
     "load_manifest",
     "make_roofsim_compile_backend",
+    "observe_eager_forward",
     "stitch_capture",
     "weight_key_from_source",
 ]
