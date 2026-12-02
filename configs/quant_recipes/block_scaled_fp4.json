@@ -1,0 +1,22 @@
+{
+  "schema_version": "0.1",
+  "description": "Block-scaled 4-bit float formats. Bytes per element = element_bits / 8 + scale_bits / (8 * block_size).",
+  "recipes": [
+    {
+      "name": "mxfp4",
+      "description": "OCP microscaling FP4: E2M1 elements, one E8M0 scale per 32 elements (4 + 8/32 bits = 0.53125 B).",
+      "element": {"dtype": "fp4_e2m1", "bits": 4},
+      "block_size": 32,
+      "scale": {"dtype": "e8m0", "bits": 8},
+      "compute_dtype": "fp4"
+    },
+    {
+      "name": "fp4_e2m1_g16",
+      "description": "E2M1 elements, one FP8 E4M3 scale per 16 elements (4 + 8/16 bits = 0.5625 B); a per-tensor scale is negligible and not counted.",
+      "element": {"dtype": "fp4_e2m1", "bits": 4},
+      "block_size": 16,
+      "scale": {"dtype": "fp8_e4m3", "bits": 8},
+      "compute_dtype": "fp4"
+    }
+  ]
+}
