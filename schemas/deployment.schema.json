@@ -7,7 +7,11 @@
   "properties": {
     "schema_version": { "type": "string", "const": "0.1" },
     "deployment_id": { "type": "string", "minLength": 1 },
-    "runtime": { "type": "string", "enum": ["sglang", "vllm", "trtllm", "generic"] },
+    "runtime": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]*$",
+      "examples": ["sglang", "vllm", "trtllm", "generic"]
+    },
     "mode": { "type": "string", "enum": ["pd_disaggregated", "colocated"] },
     "roles": {
       "type": "object",

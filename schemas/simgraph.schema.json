@@ -10,7 +10,8 @@
     "model_name": { "type": "string" },
     "source_frontend": {
       "type": "string",
-      "enum": ["torch_fx_fake", "vllm_runtime_hook", "sglang_runtime_hook", "declarative_spec", "gui_edited"]
+      "pattern": "^[a-z][a-z0-9_.-]*$",
+      "examples": ["torch_fx_fake", "vllm_runtime_hook", "sglang_runtime_hook", "declarative_spec", "gui_edited"]
     },
     "symbolic_dims": {
       "type": "object",
@@ -76,7 +77,8 @@
           "outputs": { "type": "array", "items": { "$ref": "#/$defs/tensor_meta" } },
           "compute_dtype": {
             "type": "string",
-            "enum": ["fp4", "fp8", "bf16", "fp16", "fp32", "int8", "none"]
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "examples": ["fp4", "fp8", "bf16", "fp16", "fp32", "int8", "none"]
           },
           "attributes": { "type": "object" },
           "execution": {

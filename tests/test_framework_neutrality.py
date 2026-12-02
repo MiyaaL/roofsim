@@ -93,8 +93,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     (_RULES, "marlin"): "#57",
     (_RULES, "machete"): "#57",
     (_RULES, "triton"): "#57",
-    # framework="sglang" default and the _SOURCE_FRONTENDS table.
-    (_HOOK, "vllm"): "#57",
+    # framework="sglang" default (the _SOURCE_FRONTENDS table went with #66).
     (_HOOK, "sglang"): "#57",
 }
 
