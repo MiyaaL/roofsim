@@ -14,6 +14,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from roofsim.ir.recipes import (
+    RecipeBytesView,
+    find_quant_recipe,
+    get_quant_recipe,
+    list_quant_recipes,
+)
+
 
 class OpType(str, Enum):
     GEMM = "gemm"
@@ -34,19 +41,14 @@ class OpType(str, Enum):
     CUSTOM = "custom"
 
 
-DTYPE_DEFAULT_BYTES: dict[str, float] = {
-    "fp4": 0.5,
-    "mxfp4": 0.53125,
-    "fp4_e2m1_g16": 0.5625,
-    "fp8": 1.0,
-    "fp8_e4m3": 1.0,
-    "int8": 1.0,
-    "bf16": 2.0,
-    "fp16": 2.0,
-    "fp32": 4.0,
-    "int32": 4.0,
-    "int64": 8.0,
-}
+#: Backward-compatible ``name -> effective bytes per element`` mapping.  A
+#: read-only live view of the quant recipe registry (:mod:`roofsim.ir.recipes`):
+#: the values are derived from the bundled ``configs/quant_recipes/*.json`` and
+#: recipes loaded at runtime appear here too.
+DTYPE_DEFAULT_BYTES: Mapping[str, float] = RecipeBytesView()
+
+#: Bytes per element assumed for a dtype that is not a known recipe (legacy rule).
+FALLBACK_BYTES_PER_ELEM = 2.0
 
 
 class SymbolicEvalError(ValueError):
@@ -173,11 +175,18 @@ class TensorMeta:
     bytes_per_elem: float | None = None
 
     def effective_bytes_per_elem(self) -> float:
+        """Storage bytes per element, derived from the quant recipe registry.
+
+        Precedence: explicit ``bytes_per_elem`` > ``quant_recipe`` (must be a
+        registered recipe, else ``ValueError`` listing the known ones) >
+        ``dtype`` looked up as a recipe > :data:`FALLBACK_BYTES_PER_ELEM`.
+        """
         if self.bytes_per_elem is not None:
             return self.bytes_per_elem
-        if self.quant_recipe and self.quant_recipe in DTYPE_DEFAULT_BYTES:
-            return DTYPE_DEFAULT_BYTES[self.quant_recipe]
-        return DTYPE_DEFAULT_BYTES.get(self.dtype, 2.0)
+        if self.quant_recipe:
+            return get_quant_recipe(self.quant_recipe).bytes_per_elem
+        recipe = find_quant_recipe(self.dtype)
+        return recipe.bytes_per_elem if recipe is not None else FALLBACK_BYTES_PER_ELEM
 
     def numel(self, bindings: Mapping[str, int] | None = None) -> int:
         """Total element count, resolving any symbolic dimensions via ``bindings``.
@@ -364,6 +373,12 @@ class SimGraph:
             node_ids.add(n.node_id)
             if n.layer_group_id is not None and n.layer_group_id not in group_ids:
                 errors.append(f"Node {n.node_id} references unknown layer_group_id: {n.layer_group_id}")
+            for t in (*n.inputs, *n.weights, *n.outputs):
+                if t.quant_recipe and t.bytes_per_elem is None and find_quant_recipe(t.quant_recipe) is None:
+                    errors.append(
+                        f"Node {n.node_id} tensor {t.name!r} references unknown quant_recipe "
+                        f"{t.quant_recipe!r}; known recipes: {', '.join(list_quant_recipes())}"
+                    )
         adj: dict[str, list[str]] = {nid: [] for nid in node_ids}
         indeg: dict[str, int] = {nid: 0 for nid in node_ids}
         for e in self.edges:

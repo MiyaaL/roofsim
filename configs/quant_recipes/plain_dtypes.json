@@ -1,0 +1,15 @@
+{
+  "schema_version": "0.1",
+  "description": "Plain (unscaled) storage dtypes: one element, no block scale. Bytes per element = bits / 8.",
+  "recipes": [
+    {"name": "fp4", "description": "Packed 4-bit float, no block scale.", "element": {"dtype": "fp4_e2m1", "bits": 4}, "compute_dtype": "fp4"},
+    {"name": "fp8", "description": "8-bit float.", "element": {"bits": 8}, "compute_dtype": "fp8"},
+    {"name": "fp8_e4m3", "description": "8-bit float, E4M3 encoding.", "element": {"dtype": "fp8_e4m3", "bits": 8}, "compute_dtype": "fp8"},
+    {"name": "int8", "description": "8-bit integer.", "element": {"dtype": "int8", "bits": 8}, "compute_dtype": "int8"},
+    {"name": "bf16", "description": "bfloat16.", "element": {"dtype": "bf16", "bits": 16}, "compute_dtype": "bf16"},
+    {"name": "fp16", "description": "IEEE half precision.", "element": {"dtype": "fp16", "bits": 16}, "compute_dtype": "fp16"},
+    {"name": "fp32", "description": "IEEE single precision.", "element": {"dtype": "fp32", "bits": 32}, "compute_dtype": "fp32"},
+    {"name": "int32", "description": "32-bit integer (indices, metadata); not a matmul compute dtype.", "element": {"dtype": "int32", "bits": 32}, "compute_dtype": null},
+    {"name": "int64", "description": "64-bit integer (indices, metadata); not a matmul compute dtype.", "element": {"dtype": "int64", "bits": 64}, "compute_dtype": null}
+  ]
+}

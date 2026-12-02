@@ -38,6 +38,8 @@ where = ["src"]
 # roofsim.passes.fusion.bundled_fusion_recipes_dir() under <prefix>/share/roofsim/.
 [tool.setuptools.data-files]
 "share/roofsim/configs/fusion_recipes" = ["configs/fusion_recipes/*.json"]
+# Bundled quant recipes (Issue #64): roofsim.ir.recipes.bundled_quant_recipes_dir().
+"share/roofsim/configs/quant_recipes" = ["configs/quant_recipes/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
