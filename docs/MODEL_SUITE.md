@@ -377,7 +377,7 @@ names from `roofsim.frontends.attribute_extractors`.
 | DeepSeek on SGLang's CPU path without yarn rope scaling | SGLang's CPU `get_rope_cpu` only accepts `deepseek_yarn`. Real V2/V3 checkpoints carry yarn, so the reduced config keeps it. |
 | Shared-expert fusion (DeepSeek, `num_fused_shared_experts > 0`) | Not exercised: SGLang disables it on the CPU path, so the shared expert is a separate dense MLP in the captured graph. |
 | Quantized checkpoints (FP8 / FP4 / AWQ / GPTQ) | Not attempted: all reduced configs are bf16. Quantized linear methods call CUDA-only kernels. |
-| Online hook (`make_roofsim_compile_backend` in a live SGLang engine) | Covered; see "Online hook" below. Only the decode path is torch-compiled by SGLang 0.5.22, so prefill is not captured online. |
+| Online hook (`make_roofsim_compile_backend` in a live SGLang engine) | Covered; see "Online hook" below. SGLang 0.5.22 torch-compiles the decode path itself; prefill is captured live through the eager-forward observer (Issue #73, [docs/LIVE_CAPTURE.md](LIVE_CAPTURE.md)). |
 
 ### vLLM 0.34.0
 
@@ -389,9 +389,9 @@ names from `roofsim.frontends.attribute_extractors`.
 | Sparse MLA / indexer (DeepSeek-V3.2 style) | Not in the manifest. The CPU platform rejects sparse MLA (`use_sparse`). |
 | Qwen2-VL / Qwen2.5-VL vision tower | Not attempted on vLLM. Same data-dependent `grid_thw` / `cu_seqlens` (`Tensor.tolist()`) issue as on SGLang. |
 | Fused shared experts, DP / EP all-to-all kernels | Not exercised: single rank, CPU platform, TP=1, so the DeepSeek shared expert is a separate dense MLP (as on SGLang). Deployment-level collectives are inserted by RoofSim's passes, not captured. |
-| Online hook (`make_roofsim_compile_backend` in a live vLLM server) | **Not attempted.** `scripts/live_capture.py --framework vllm` is a declared hook point only; it needs a separate `roofsim-vllm` env, real weights and a GPU. |
+| Online hook (`make_roofsim_compile_backend` in a live vLLM server) | Covered from the `roofsim-vllm` env (Issue #73): vLLM 0.34.0 traces the whole forward with a dynamic token axis, so prefill and decode arrive in one fragment; see [docs/LIVE_CAPTURE.md](LIVE_CAPTURE.md). Layer folding of that graph is still open (op rules, Issue #57). |
 
-## Online hook (Issue #61)
+## Online hook (Issues #61, #73)
 
 `make_roofsim_compile_backend` running inside a live SGLang engine, compared
 with the offline capture of the same model.
@@ -401,7 +401,9 @@ with the offline capture of the same model.
 | Runner (one GPU, idle check, fixed prompts, clean shutdown, stitching) | `scripts/live_capture.py` |
 | Stitching / folding / symbolic sizes (pure Python) | `src/roofsim/frontends/fragment_stitch.py` |
 | Fragment specs + call trace, `stitch_capture()` | `src/roofsim/frontends/runtime_hook.py` |
-| Tests | `tests/test_frontend_fragment_stitch.py` (torch-free), `tests/test_frontend_graph_break_stitch.py` (torch, CPU), `tests/live/test_live_sglang_capture.py` (GPU-gated) |
+| Eager-forward observer (uncompiled phases) | `src/roofsim/frontends/runtime_hook.py` |
+| Per-forward phase labels, dynamic-shape binding | `src/roofsim/frontends/fragment_stitch.py` |
+| Tests | `tests/test_frontend_fragment_stitch.py` (torch-free), `tests/test_frontend_graph_break_stitch.py` (torch, CPU), `tests/test_frontend_prefill_observation.py` (mostly torch-free), `tests/live/test_live_sglang_capture.py` (GPU-gated) |
 
 ```bash
 # <python> = roofsim-dev (torch 2.14.1 + SGLang 0.5.22); the GPU must have no compute process

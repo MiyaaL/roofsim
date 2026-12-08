@@ -217,7 +217,8 @@ def health() -> dict[str, Any]:
 def meta(max_sweep_points: int = DEFAULT_MAX_SWEEP_POINTS) -> dict[str, Any]:
     from roofsim.cost.calibration import COST_MODES
     from roofsim.engine.sweep import SCENARIO_FIELDS
-    from roofsim.ir.simgraph import DTYPE_DEFAULT_BYTES, OpType
+    from roofsim.ir.recipes import list_quant_recipes
+    from roofsim.ir.simgraph import OpType
     from roofsim.passes.fusion import FUSION_KINDS, get_fusion_preset, list_fusion_presets
     from roofsim.passes.sharding import DEFAULT_COLLECTIVE_AXIS, PARALLEL_AXES
 
@@ -230,7 +231,7 @@ def meta(max_sweep_points: int = DEFAULT_MAX_SWEEP_POINTS) -> dict[str, Any]:
         "op_types": [t.value for t in OpType],
         "collective_kinds": sorted(DEFAULT_COLLECTIVE_AXIS),
         "parallel_axes": list(PARALLEL_AXES),
-        "dtypes": sorted(DTYPE_DEFAULT_BYTES),
+        "dtypes": list_quant_recipes(),
         "export_formats": list(EXPORT_MEDIA_TYPES),
         "cost_modes": list(COST_MODES),
         "sweep_scenario_fields": list(SCENARIO_FIELDS),
