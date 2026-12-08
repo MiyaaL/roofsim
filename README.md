@@ -93,4 +93,5 @@ This repository follows a 4-Agent workflow (**Agent A**: Manager, **Agent B**: Q
 - [AGENTS.md](AGENTS.md) — Rules, state machine, branch & label contracts.
 - [docs/MULTI_AGENT_WORKFLOW.md](docs/MULTI_AGENT_WORKFLOW.md) — Operational playbook & agent prompt templates.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Detailed technical specification.
+- [docs/LIVE_CAPTURE.md](docs/LIVE_CAPTURE.md) — Live capture: which phases run through a real engine and how.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Milestone breakdown (`M0`–`M4`).

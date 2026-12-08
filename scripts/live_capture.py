@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run a live SGLang engine on ONE idle GPU with the RoofSim torch.compile hook (M4-01c, Issue #61).
+"""Run a live engine on ONE idle GPU with the RoofSim torch.compile hook (M4-01c #61, M4-01d #73).
 
-Usage (with an interpreter that has torch + sglang, e.g. ``runtime.python_bin``)::
+Usage (with an interpreter that has torch + the framework, e.g. ``runtime.python_bin``)::
 
     <python> scripts/live_capture.py --model /path/to/Qwen3-1.7B --gpu 0 --out /tmp/live_qwen3
+    <roofsim-vllm python> scripts/live_capture.py --framework vllm --model ... --gpu 0 --out ...
 
 What it does:
 
@@ -14,16 +15,30 @@ What it does:
    into every engine process through a generated ``sitecustomize.py``: each
    ``torch.compile`` call gets ``make_roofsim_compile_backend(<out>/pid<N>)``
    as its backend (eager fallback, no Inductor).
-3. Generates a fixed prompt set (prefill + a few decode steps, greedy), shuts
-   the engine down, then kills -- by PID, never by pattern -- any process of
-   that session still alive and verifies none is left on the GPU.
-4. Stitches every capture directory into ``model.simgraph.json`` with
-   :func:`roofsim.frontends.runtime_hook.stitch_capture` and writes
-   ``<out>/summary.json`` (generation outputs, timings, stitch reports).
+3. **Eager-forward observation** (``--observe-eager N``, Issue #73): a runtime
+   may compile one phase only (e.g. decode, replayed as CUDA graphs) and run
+   the other eagerly.  The hook then also installs
+   :func:`roofsim.frontends.runtime_hook.observe_eager_forward` on the module
+   whose forward the runtime compiled: once the driver *arms* it (after
+   engine start-up and warm-up, by creating ``<out>/observe.arm``) the next
+   ``N`` uncompiled calls of that forward go through ``torch.compile`` with
+   the RoofSim backend, written to ``<out>/pid<N>-eager``.  Prefill CUDA
+   graphs are disabled for such a run so prefill runs through Python.
+4. Generates a fixed workload: a few single prompts of different lengths, one
+   after the other (several prefill sizes), then a batch of prompts (prefill +
+   a few decode steps, greedy).  Shuts the engine down, then kills -- by PID,
+   never by pattern -- any process of that session still alive and verifies
+   none is left on the GPU.
+5. Stitches every capture directory into ``model.simgraph.json`` with
+   :func:`roofsim.frontends.runtime_hook.stitch_capture` (every forward is
+   labelled ``prefill`` / ``decode``) and writes ``<out>/summary.json``:
+   generation outputs, timings, stitch reports and ``phases`` -- which phases
+   were captured live, by which capture path, and which still come from the
+   offline capture.
 
-Frameworks: ``sglang`` (implemented).  ``vllm`` is a declared hook point:
-vLLM is not installed in the SGLang env; it is meant to run from a separate
-``roofsim-vllm`` env and raises until implemented.
+Frameworks: ``sglang`` (``roofsim-dev`` env) and ``vllm`` (``roofsim-vllm``
+env).  Framework names live only in this script's tables; the hook and the
+stitcher are framework-neutral.
 """
 
 from __future__ import annotations
@@ -45,16 +60,40 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-#: Fixed prompts: different lengths so prefill sees several token counts.
+#: Fixed prompts, generated together: one batched prefill, then decode steps.
 PROMPTS = (
     "The capital of France is",
     "1 + 1 =",
     "Write one sentence about the ocean:",
     "List three prime numbers:",
 )
+#: Prompts generated one at a time before the batch: distinct lengths give
+#: several prefill token counts (so the stitcher can symbolize the token axis).
+SOLO_PROMPTS = (
+    "Name a colour:",
+    "Translate 'good morning' into Spanish, please:",
+    "Describe, in a single short sentence, why the sky looks blue during the day:",
+)
 MAX_NEW_TOKENS = 8
+SOLO_MAX_NEW_TOKENS = 2
+#: Most sequences the workload decodes at once (labels forwards without lm_head).
+DECODE_MAX_TOKENS = max(len(PROMPTS), 1)
 FRAMEWORKS = ("sglang", "vllm")
 FORBIDDEN_PORTS = frozenset({8000})
+
+#: Per-framework engine environment.  Compile caches must be off: a cache hit
+#: skips Dynamo, so the hook would never see a graph.
+FRAMEWORK_ENV: dict[str, dict[str, str]] = {
+    "sglang": {},
+    "vllm": {"VLLM_DISABLE_COMPILE_CACHE": "1", "VLLM_USE_AOT_COMPILE": "0"},
+}
+#: Default ``--observe-eager`` per framework: how many uncompiled forward calls
+#: to observe.  0 where the runtime's own compile already serves every phase
+#: (observing would also shadow a forward the runtime dispatches itself).
+FRAMEWORK_OBSERVE_EAGER: dict[str, int] = {"sglang": 16, "vllm": 0}
+ARM_FILE = "observe.arm"
+EAGER_SUFFIX = "-eager"
+OBSERVER_STATUS = "observer.json"
 
 SITECUSTOMIZE = textwrap.dedent(
     '''\
@@ -67,13 +106,25 @@ SITECUSTOMIZE = textwrap.dedent(
         _roofsim_orig_compile = torch.compile
 
         def _roofsim_compile(model=None, *args, **kwargs):
-            from roofsim.frontends.runtime_hook import make_roofsim_compile_backend
+            from roofsim.frontends.runtime_hook import make_roofsim_compile_backend, observe_eager_forward
 
-            out = os.path.join(os.environ["ROOFSIM_HOOK_DIR"], f"pid{os.getpid()}")
-            kwargs["backend"] = make_roofsim_compile_backend(
-                out, framework=os.environ.get("ROOFSIM_HOOK_FRAMEWORK", "sglang"))
+            root = os.environ["ROOFSIM_HOOK_DIR"]
+            framework = os.environ["ROOFSIM_HOOK_FRAMEWORK"]
+            out = os.path.join(root, f"pid{os.getpid()}")
+            kwargs["backend"] = make_roofsim_compile_backend(out, framework=framework)
             kwargs.pop("mode", None)
             kwargs.pop("options", None)
+            observe = int(os.environ.get("ROOFSIM_HOOK_OBSERVE_EAGER", "0") or 0)
+            if observe > 0 and model is not None:
+                eager_out = out + os.environ.get("ROOFSIM_HOOK_EAGER_SUFFIX", "-eager")
+                observe_eager_forward(
+                    model,
+                    make_roofsim_compile_backend(eager_out, framework=framework),
+                    compile_fn=_roofsim_orig_compile,
+                    max_calls=observe,
+                    arm_file=os.path.join(root, os.environ.get("ROOFSIM_HOOK_ARM_FILE", "observe.arm")),
+                    status_file=os.path.join(eager_out, os.environ.get("ROOFSIM_HOOK_OBSERVER_STATUS", "observer.json")),
+                )
             if model is None:
                 return _roofsim_orig_compile(*args, **kwargs)
             return _roofsim_orig_compile(model, *args, **kwargs)
@@ -167,10 +218,33 @@ def kill_session(sid: int, grace_s: float = 10.0) -> list[int]:
 # --------------------------------------------------------------------------- #
 # Child: the engine run                                                       #
 # --------------------------------------------------------------------------- #
+def arm_observer(out: str | Path) -> None:
+    """Arm eager-forward observation (engine is up and warmed up)."""
+    (Path(out) / ARM_FILE).write_text(f"{time.time()}\n", encoding="utf-8")
+
+
+def _result(started: float, up: float, solo: list[dict[str, Any]], batch: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "engine_up_s": round(up, 1),
+        "total_s": round(time.time() - started, 1),
+        "solo_prompts": list(SOLO_PROMPTS),
+        "solo_outputs": [r["text"] for r in solo],
+        "solo_prompt_tokens": [r["prompt_tokens"] for r in solo],
+        "prompts": list(PROMPTS),
+        "outputs": [r["text"] for r in batch],
+        "prompt_tokens": [r["prompt_tokens"] for r in batch],
+        "completion_tokens": [r["completion_tokens"] for r in batch],
+    }
+
+
 def _child_sglang(args: argparse.Namespace) -> dict[str, Any]:
     import sglang as sgl
 
     started = time.time()
+    extra: dict[str, Any] = {}
+    if args.observe_eager > 0:
+        # Prefill must run through Python to be observed (no prefill CUDA graph replay).
+        extra["disable_prefill_cuda_graph"] = True
     engine = sgl.Engine(
         model_path=args.model,
         tp_size=1,
@@ -179,29 +253,48 @@ def _child_sglang(args: argparse.Namespace) -> dict[str, Any]:
         mem_fraction_static=args.mem_fraction,
         log_level="error",
         port=args.port,
+        **extra,
     )
     up = time.time() - started
+    arm_observer(args.out)
+
+    def run(prompts: list[str], max_new: int) -> list[dict[str, Any]]:
+        outs = engine.generate(prompts, {"max_new_tokens": max_new, "temperature": 0})
+        return [{"text": o["text"], "prompt_tokens": o.get("meta_info", {}).get("prompt_tokens"),
+                 "completion_tokens": o.get("meta_info", {}).get("completion_tokens")} for o in outs]
+
     try:
-        outs = engine.generate(list(PROMPTS), {"max_new_tokens": MAX_NEW_TOKENS, "temperature": 0})
-        texts = [o["text"] for o in outs]
-        meta = [o.get("meta_info", {}) for o in outs]
+        solo = [run([p], SOLO_MAX_NEW_TOKENS)[0] for p in SOLO_PROMPTS]
+        batch = run(list(PROMPTS), MAX_NEW_TOKENS)
     finally:
         engine.shutdown()
-    return {
-        "engine_up_s": round(up, 1),
-        "total_s": round(time.time() - started, 1),
-        "prompts": list(PROMPTS),
-        "outputs": texts,
-        "prompt_tokens": [m.get("prompt_tokens") for m in meta],
-        "completion_tokens": [m.get("completion_tokens") for m in meta],
-    }
+    return _result(started, up, solo, batch)
 
 
 def _child_vllm(args: argparse.Namespace) -> dict[str, Any]:
-    raise NotImplementedError(
-        "vLLM live capture is a hook point only: run it from the roofsim-vllm env "
-        "(vllm.LLM(..., compilation_config=...)) once that env exists"
+    from vllm import LLM, SamplingParams
+
+    started = time.time()
+    llm = LLM(
+        model=args.model,
+        tensor_parallel_size=1,
+        gpu_memory_utilization=args.mem_fraction,
+        max_model_len=2048,
+        enforce_eager=False,
+        # Every step must run the (eager) captured callable: no CUDA graph replay.
+        compilation_config={"cudagraph_mode": "NONE"},
     )
+    up = time.time() - started
+    arm_observer(args.out)
+
+    def run(prompts: list[str], max_new: int) -> list[dict[str, Any]]:
+        outs = llm.generate(prompts, SamplingParams(max_tokens=max_new, temperature=0))
+        return [{"text": o.outputs[0].text, "prompt_tokens": len(o.prompt_token_ids or ()),
+                 "completion_tokens": len(o.outputs[0].token_ids)} for o in outs]
+
+    solo = [run([p], SOLO_MAX_NEW_TOKENS)[0] for p in SOLO_PROMPTS]
+    batch = run(list(PROMPTS), MAX_NEW_TOKENS)
+    return _result(started, up, solo, batch)
 
 
 def child_main(args: argparse.Namespace) -> int:
@@ -219,10 +312,20 @@ def _child_env(args: argparse.Namespace, out: Path, site: Path) -> dict[str, str
     env["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     env["ROOFSIM_HOOK_DIR"] = str(out)
     env["ROOFSIM_HOOK_FRAMEWORK"] = args.framework
+    env.update(FRAMEWORK_ENV.get(args.framework, {}))
+    env["ROOFSIM_HOOK_OBSERVE_EAGER"] = str(args.observe_eager)
+    env["ROOFSIM_HOOK_ARM_FILE"] = ARM_FILE
+    env["ROOFSIM_HOOK_EAGER_SUFFIX"] = EAGER_SUFFIX
+    env["ROOFSIM_HOOK_OBSERVER_STATUS"] = OBSERVER_STATUS
     # JIT kernels need ``ninja`` etc. from the interpreter's own env.
     env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])
     env["PYTHONPATH"] = os.pathsep.join(p for p in [str(site), str(SRC), env.get("PYTHONPATH", "")] if p)
     return env
+
+
+def capture_path(dir_name: str) -> str:
+    """``eager_observer`` for an observed-forward capture dir, else ``runtime_compile``."""
+    return "eager_observer" if dir_name.endswith(EAGER_SUFFIX) else "runtime_compile"
 
 
 def stitch_all(out: Path, model_name: str) -> dict[str, Any]:
@@ -232,8 +335,34 @@ def stitch_all(out: Path, model_name: str) -> dict[str, Any]:
     for sub in sorted(p for p in out.iterdir() if p.is_dir() and p.name.startswith("pid")):
         if not list(sub.glob("*.fragment.json")):
             continue
-        reports[sub.name] = stitch_capture(sub, model_name=model_name)
+        extra: dict[str, Any] = {"capture_path": capture_path(sub.name)}
+        status = sub / OBSERVER_STATUS
+        if status.exists():
+            extra["observer"] = json.loads(status.read_text(encoding="utf-8"))
+        reports[sub.name] = stitch_capture(sub, model_name=model_name, decode_max_tokens=DECODE_MAX_TOKENS,
+                                           extra_report=extra)
     return reports
+
+
+def phase_report(stitch: dict[str, Any]) -> dict[str, Any]:
+    """Which phases were captured live (and how), which still come from offline capture."""
+    live: dict[str, dict[str, Any]] = {}
+    for name, report in sorted(stitch.items()):
+        for phase, sizes in (report.get("phases") or {}).items():
+            if phase == "unknown":
+                continue
+            entry = live.setdefault(phase, {"capture_dirs": [], "capture_paths": [], "token_counts": []})
+            entry["capture_dirs"].append(name)
+            if report.get("capture_path") not in entry["capture_paths"]:
+                entry["capture_paths"].append(report.get("capture_path"))
+            entry["token_counts"] = sorted({*entry["token_counts"], *sizes})
+    model_graphs = {name: {"capture_path": r.get("capture_path"), "phases": r.get("model_graph_phases", []),
+                           "model_graph": r.get("model_graph")} for name, r in sorted(stitch.items())}
+    return {
+        "captured_live": live,
+        "not_captured_live": [p for p in ("prefill", "decode") if p not in live],
+        "model_graphs": model_graphs,
+    }
 
 
 def parent_main(args: argparse.Namespace) -> int:
@@ -255,6 +384,7 @@ def parent_main(args: argparse.Namespace) -> int:
     cmd = [sys.executable, str(Path(__file__).resolve()), "--child", "--framework", args.framework,
            "--model", args.model, "--gpu", str(args.gpu), "--out", str(out), "--port", str(port),
            "--max-bs", str(args.max_bs), "--mem-fraction", str(args.mem_fraction),
+           "--observe-eager", str(args.observe_eager),
            "--child-result", str(child_result)]
     log_path = out / "engine.log"
     started = time.time()
@@ -276,6 +406,7 @@ def parent_main(args: argparse.Namespace) -> int:
         "gpu": args.gpu,
         "port": port,
         "torch_compile_max_bs": args.max_bs,
+        "observe_eager": args.observe_eager,
         "mem_fraction_static": args.mem_fraction,
         "exit_code": code,
         "wall_s": round(time.time() - started, 1),
@@ -287,11 +418,15 @@ def parent_main(args: argparse.Namespace) -> int:
         summary["generation"] = json.loads(child_result.read_text(encoding="utf-8"))
     try:
         summary["stitch"] = stitch_all(out, Path(args.model).name)
+        summary["phases"] = phase_report(summary["stitch"])
     except Exception as exc:  # noqa: BLE001 - report, never hide
         summary["stitch_error"] = f"{type(exc).__name__}: {exc}"
     (out / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8")
     ok = code == 0 and "generation" in summary and not still_on_gpu and "stitch_error" not in summary
-    print(json.dumps({k: summary[k] for k in ("exit_code", "wall_s", "leftover_pids_killed", "pids_still_on_gpu")}))
+    brief = {k: summary[k] for k in ("exit_code", "wall_s", "leftover_pids_killed", "pids_still_on_gpu")}
+    phases = summary.get("phases") or {}
+    brief["phases_captured_live"] = {k: v["capture_paths"] for k, v in (phases.get("captured_live") or {}).items()}
+    print(json.dumps(brief))
     print(f"summary: {out / 'summary.json'}")
     return 0 if ok else 1
 
@@ -304,6 +439,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--framework", choices=FRAMEWORKS, default="sglang")
     p.add_argument("--port", type=int, default=0, help="engine port (default: a free port, never 8000)")
     p.add_argument("--max-bs", type=int, default=4, help="torch_compile_max_bs")
+    p.add_argument("--observe-eager", type=int, default=-1,
+                   help="uncompiled forward calls to observe after warm-up (0 = off; default: per framework)")
     p.add_argument("--mem-fraction", type=float, default=0.3, help="mem_fraction_static (<= 0.4)")
     p.add_argument("--timeout", type=float, default=1800.0, help="seconds before the engine run is killed")
     p.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
@@ -319,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
     if not 0.0 < args.mem_fraction <= 0.4:
         print("error: --mem-fraction must be in (0, 0.4]", file=sys.stderr)
         return 2
+    if args.observe_eager < 0:
+        args.observe_eager = FRAMEWORK_OBSERVE_EAGER.get(args.framework, 0)
     if args.child:
         return child_main(args)
     return parent_main(args)
