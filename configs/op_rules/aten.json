@@ -1,0 +1,94 @@
+{
+  "pack": "aten",
+  "framework": "aten",
+  "load_order": 0,
+  "description": "Core PyTorch / aten ops, Python builtins and generic namespaced norm kernels (framework-neutral).",
+  "rules": [
+    {"canonical_op": "gemm", "patterns": [
+      "aten::linear", "aten::matmul", "aten::mm", "aten::bmm", "aten::addmm", "aten::baddbmm",
+      "aten::addbmm", "aten::einsum", "aten::_scaled_mm", "aten::addmv", "aten::mv",
+      "aten::_int_mm"
+    ]},
+    {"canonical_op": "attention", "attribute_extractor": "attention_bhsd", "patterns": [
+      "aten::scaled_dot_product_attention", "aten::_scaled_dot_product_flash_attention",
+      "aten::_scaled_dot_product_flash_attention_for_cpu",
+      "aten::_scaled_dot_product_efficient_attention", "aten::_scaled_dot_product_cudnn_attention",
+      "aten::_flash_attention_forward", "aten::_efficient_attention_forward"
+    ]},
+    {"canonical_op": "norm", "attribute_extractor": "norm_kind", "patterns": [
+      "aten::layer_norm", "aten::native_layer_norm", "aten::rms_norm", "aten::_fused_rms_norm",
+      "aten::group_norm", "aten::native_group_norm", "aten::batch_norm", "aten::instance_norm"
+    ]},
+    {"pattern": "(?i)[\\w.]+::\\w*(rms|layer)_?norm\\w*", "match": "regex", "canonical_op": "norm"},
+    {"canonical_op": "activation", "attribute_extractor": "activation_kind", "patterns": [
+      "aten::silu", "aten::gelu", "aten::relu", "aten::relu6", "aten::softmax", "aten::_softmax",
+      "aten::log_softmax", "aten::_log_softmax", "aten::sigmoid", "aten::tanh", "aten::hardswish",
+      "aten::hardsigmoid", "aten::mish", "aten::leaky_relu", "aten::elu", "aten::selu",
+      "aten::celu", "aten::softplus", "aten::glu", "aten::_safe_softmax"
+    ]},
+    {"canonical_op": "elementwise", "attribute_extractor": "elementwise_kind", "patterns": [
+      "aten::add", "aten::sub", "aten::rsub", "aten::mul", "aten::div", "aten::true_divide",
+      "aten::truediv", "aten::floor_divide", "aten::floordiv", "aten::pow", "aten::rsqrt",
+      "aten::sqrt", "aten::exp", "aten::log", "aten::neg", "aten::abs", "aten::reciprocal",
+      "aten::mean", "aten::sum", "aten::amax", "aten::amin", "aten::max", "aten::min",
+      "aten::maximum", "aten::minimum", "aten::var", "aten::std", "aten::where",
+      "aten::masked_fill", "aten::clamp", "aten::clamp_min", "aten::clamp_max", "aten::triu",
+      "aten::tril", "aten::cos", "aten::sin", "aten::cat", "aten::stack", "aten::copy",
+      "aten::_to_copy", "aten::to", "aten::type_as", "aten::float", "aten::half", "aten::bfloat16",
+      "aten::long", "aten::int", "aten::double", "aten::eq", "aten::ne", "aten::lt", "aten::le",
+      "aten::gt", "aten::ge", "aten::logical_and", "aten::logical_or", "aten::logical_not",
+      "aten::bitwise_and", "aten::bitwise_or", "aten::cumsum", "aten::repeat",
+      "aten::repeat_interleave", "aten::erf", "aten::square", "aten::lerp", "aten::addcmul",
+      "aten::addcdiv", "aten::fill", "aten::zero", "aten::roll", "aten::pad",
+      "aten::constant_pad_nd", "aten::polar", "aten::view_as_complex", "aten::view_as_real",
+      "aten::bitwise_not", "aten::bitwise_xor", "aten::logical_xor", "aten::sign", "aten::floor",
+      "aten::ceil", "aten::round", "aten::trunc", "aten::isnan", "aten::isinf", "aten::nan_to_num",
+      "aten::outer", "aten::avg_pool1d", "aten::avg_pool2d", "aten::avg_pool3d",
+      "aten::adaptive_avg_pool1d", "aten::adaptive_avg_pool2d", "aten::adaptive_avg_pool3d",
+      "aten::_adaptive_avg_pool2d", "aten::max_pool1d", "aten::max_pool2d", "aten::max_pool3d",
+      "aten::adaptive_max_pool2d", "aten::pixel_shuffle", "aten::pixel_unshuffle", "aten::prod",
+      "aten::all", "aten::any", "aten::argmax", "aten::argmin", "aten::logsumexp"
+    ]},
+    {"canonical_op": "gemm", "attribute_extractor": "conv_implicit_gemm", "patterns": [
+      "aten::conv1d", "aten::conv2d", "aten::conv3d", "aten::convolution", "aten::_convolution",
+      "aten::conv_transpose1d", "aten::conv_transpose2d", "aten::conv_transpose3d"
+    ]},
+    {"pattern": "aten::*_", "match": "glob", "canonical_op": "elementwise", "attribute_extractor": "elementwise_kind"},
+    {"canonical_op": "embedding", "patterns": [
+      "aten::embedding", "aten::embedding_bag", "aten::_embedding_bag"
+    ]},
+    {"canonical_op": "sparse_indexer", "attribute_extractor": "indexer_kind", "patterns": [
+      "aten::topk", "aten::gather", "aten::index_select", "aten::index", "aten::take",
+      "aten::take_along_dim", "aten::scatter", "aten::scatter_add", "aten::scatter_reduce",
+      "aten::index_add", "aten::index_put", "aten::index_copy", "aten::sort", "aten::argsort",
+      "aten::masked_select", "aten::nonzero"
+    ]},
+    {"skip": true, "patterns": [
+      "aten::view", "aten::_unsafe_view", "aten::reshape", "aten::permute", "aten::transpose",
+      "aten::t", "aten::expand", "aten::expand_as", "aten::unsqueeze", "aten::squeeze",
+      "aten::flatten", "aten::unflatten", "aten::contiguous", "aten::split",
+      "aten::split_with_sizes", "aten::chunk", "aten::unbind", "aten::slice", "aten::select",
+      "aten::narrow", "aten::getitem", "aten::alias", "aten::detach", "aten::lift_fresh_copy",
+      "aten::clone", "aten::dropout", "aten::native_dropout", "aten::feature_dropout",
+      "aten::sym_size", "aten::sym_numel", "aten::sym_stride", "aten::sym_storage_offset",
+      "aten::size", "aten::dim", "aten::item", "aten::numel", "aten::stride",
+      "aten::_local_scalar_dense", "aten::empty", "aten::zeros", "aten::ones", "aten::full",
+      "aten::arange", "aten::empty_like", "aten::zeros_like", "aten::ones_like", "aten::full_like",
+      "aten::new_empty", "aten::new_zeros", "aten::new_ones", "aten::new_full",
+      "aten::scalar_tensor", "aten::as_strided", "aten::movedim", "aten::view_as",
+      "aten::dropout_", "aten::unsafe_split", "aten::_assert_async", "aten::_assert_scalar",
+      "aten::_assert_tensor_metadata", "aten::sym_constrain_range",
+      "aten::sym_constrain_range_for_size", "aten::_check_is_size", "aten::set_grad_enabled",
+      "aten::_set_grad_enabled", "aten::requires_grad_", "aten::is_floating_point", "aten::type",
+      "aten::device", "aten::_enter_autocast", "aten::_exit_autocast", "aten::numpy_T", "aten::mT",
+      "aten::mH", "aten::adjoint", "aten::matrix_H", "aten::randint", "aten::rand", "aten::randn",
+      "aten::rand_like", "aten::randn_like", "aten::randint_like", "aten::randperm",
+      "aten::empty_strided", "aten::new_empty_strided", "aten::lift", "aten::resolve_conj",
+      "aten::resolve_neg", "aten::_unsafe_index", "aten::squeeze_copy", "aten::unsqueeze_copy",
+      "aten::view_copy", "aten::t_copy", "aten::permute_copy", "aten::transpose_copy",
+      "aten::expand_copy", "aten::slice_copy", "aten::select_copy", "aten::alias_copy",
+      "aten::_reshape_alias", "aten::unfold", "builtins::getattr", "builtins::getitem",
+      "builtins::len", "builtins::int", "builtins::float", "builtins::isinstance"
+    ]}
+  ]
+}

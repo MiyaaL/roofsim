@@ -406,7 +406,7 @@ class CompileBackendTest(unittest.TestCase):
             with torch.no_grad():
                 self.assertTrue(torch.equal(compiled(self.ids), self.model(self.ids)))
             self.assertGreaterEqual(len(calls), 1)
-            self.assertTrue(list(Path(tmp).glob("sglang_subgraph_0.simgraph.json")))
+            self.assertTrue(list(Path(tmp).glob("generic_subgraph_0.simgraph.json")))
 
     def test_thread_safe_index_allocation(self) -> None:
         import torch.fx as fx
@@ -425,7 +425,7 @@ class CompileBackendTest(unittest.TestCase):
                 th.join()
             manifest = load_manifest(tmp)
             self.assertEqual([e["index"] for e in manifest["subgraphs"]], list(range(16)))
-            self.assertEqual(len(list(Path(tmp).glob("sglang_subgraph_*.simgraph.json"))), 16)
+            self.assertEqual(len(list(Path(tmp).glob("generic_subgraph_*.simgraph.json"))), 16)
             self.assertTrue(all(callable(r) for r in results))
 
     def test_weight_key_from_source(self) -> None:

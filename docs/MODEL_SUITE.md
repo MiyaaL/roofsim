@@ -330,10 +330,11 @@ matched by class-name suffix globs, and a test rejects family names anywhere in
 a rule pattern, class name included. Model-specific activations whose class
 name carries a family / vendor name (vLLM `SwigluOAIAndMul`) are deliberately
 not mapped; a model using one fails the 0-unmapped-ops check instead of
-silently passing. Every rule lives in
-`src/roofsim/frontends/_builtin_rules.py`, in the same structure as the
-SGLang rules: `_vllm_module_rules` next to `_sglang_module_rules`, and the
-`roofsim` stub rules in `roofsim_rules`. #57 will move this rule data to JSON.
+silently passing. Since #57 every rule is data: the JSON rule packs
+`configs/op_rules/{aten,vllm,sglang,roofsim}.json` (one per framework, plus the
+neutral `aten` pack and the `roofsim` capture-stub pack), loaded by name by
+`default_registry(packs=[...])`; attribute extractors are referenced by neutral
+names from `roofsim.frontends.attribute_extractors`.
 
 1. **`vllm` module rules** (`vllm.model_executor.layers.*`, generic layer
    classes only):

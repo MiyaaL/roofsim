@@ -23,8 +23,8 @@ Runtimes whose MoE routing / expert kernels sit behind a non-module API
 * ``moe_experts(hidden, topk_weights, topk_ids, w13, w2, w13_bias, w2_bias)``
   -> ``[tokens, hidden]`` over stacked ``[experts, out, in]`` expert weights.
 
-The ops are mapped by the built-in ``roofsim`` rule set
-(:mod:`roofsim.frontends._builtin_rules`) to canonical ``attention`` /
+The ops are mapped by the bundled ``roofsim`` rule pack
+(``configs/op_rules/roofsim.json``) to canonical ``attention`` /
 ``moe_router`` / ``moe_fused`` nodes.  They are never executed for real:
 calling them outside a fake / meta trace raises.
 

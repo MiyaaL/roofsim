@@ -35,14 +35,12 @@ from __future__ import annotations
 
 import copy
 import json
-import site
-import sys
-import sysconfig
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from roofsim.bundled import bundled_config_dir
 from roofsim.ir.simgraph import OpType, SimEdge, SimGraph, SimNode
 from roofsim.passes._graph import (
     clone_graph,
@@ -670,17 +668,7 @@ def bundled_fusion_recipes_dir(
     ``prefixes`` default to the interpreter's data / install prefixes, under which
     a wheel installs ``share/roofsim/configs/fusion_recipes``.
     """
-    root = Path(source_root) if source_root is not None else Path(__file__).resolve().parents[3]
-    candidates = [root / "configs" / FUSION_RECIPES_DIRNAME]
-    if prefixes is None:
-        prefixes = (sysconfig.get_path("data"), sys.prefix, sys.base_prefix, site.USER_BASE)
-    share = Path("share") / "roofsim" / "configs" / FUSION_RECIPES_DIRNAME
-    for prefix in dict.fromkeys(str(p) for p in prefixes if p):
-        candidates.append(Path(prefix) / share)
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
-    return None
+    return bundled_config_dir(FUSION_RECIPES_DIRNAME, source_root=source_root, prefixes=prefixes)
 
 
 register_fusion_preset(FusionPreset("none", (), "Identity: no fusion."))

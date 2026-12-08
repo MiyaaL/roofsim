@@ -17,11 +17,10 @@ import cross_framework  # noqa: E402
 import manifest  # noqa: E402
 
 from roofsim.frontends import capture_ops  # noqa: E402
-from roofsim.frontends._builtin_rules import (  # noqa: E402
+from roofsim.frontends.attribute_extractors import (  # noqa: E402
     _bshd_attention_attrs,
     _experts_attrs,
     _router_attrs,
-    vllm_rules,
 )
 from roofsim.frontends.op_registry import CanonicalOpRegistry, default_registry  # noqa: E402
 from roofsim.ir.simgraph import LayerGroup, OpType, SimEdge, SimGraph, SimNode, TensorMeta  # noqa: E402
@@ -96,7 +95,7 @@ class VllmModuleRulesTest(unittest.TestCase):
                 self.assertIsNone(reg.resolve(name))
 
     def test_rules_name_no_model_family(self) -> None:
-        for rule in vllm_rules():
+        for rule in default_registry(["vllm"]).rules:
             with self.subTest(pattern=rule.target_pattern):
                 self.assertIsNone(FORBIDDEN_IDENTIFIER.search(rule.target_pattern))
 
