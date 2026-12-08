@@ -1,3 +1,11 @@
+from roofsim.ir.recipes import (
+    QuantRecipe,
+    get_quant_recipe,
+    list_quant_recipes,
+    load_quant_recipes,
+    quant_recipe_bytes,
+    register_quant_recipe,
+)
 from roofsim.ir.simgraph import (
     DTYPE_DEFAULT_BYTES,
     LayerGroup,
@@ -16,6 +24,7 @@ __all__ = [
     "DTYPE_DEFAULT_BYTES",
     "LayerGroup",
     "OpType",
+    "QuantRecipe",
     "SimEdge",
     "SimGraph",
     "SimNode",
@@ -24,4 +33,9 @@ __all__ = [
     "UnboundSymbolError",
     "evaluate_dimension",
     "evaluate_shape_expr",
+    "get_quant_recipe",
+    "list_quant_recipes",
+    "load_quant_recipes",
+    "quant_recipe_bytes",
+    "register_quant_recipe",
 ]
